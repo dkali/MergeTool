@@ -1,6 +1,14 @@
 mod diff;
 
-use std::{cell::RefCell, fs, ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    fs,
+    ops::{Deref, DerefMut, Range},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use diff::{Comparison, LINE_HEIGHT};
 use gpui_kit::{
@@ -115,6 +123,22 @@ fn modified_side(
         (true, false) => Some(Side::Left),
         (false, true) => Some(Side::Right),
         (true, true) => Some(last_modified_side.unwrap_or(Side::Left)),
+    }
+}
+
+fn mark_tab_clean(tab: &mut ComparisonTab, side: Side) {
+    match side {
+        Side::Left => tab.left_dirty = false,
+        Side::Right => tab.right_dirty = false,
+    }
+    if tab.last_modified_side == Some(side) {
+        tab.last_modified_side = if tab.left_dirty {
+            Some(Side::Left)
+        } else if tab.right_dirty {
+            Some(Side::Right)
+        } else {
+            None
+        };
     }
 }
 
@@ -277,7 +301,8 @@ impl LineDecorationProvider for ChangedRows {
     }
 }
 
-struct CompareApp {
+struct ComparisonTab {
+    id: usize,
     left: Entity<EditorState>,
     right: Entity<EditorState>,
     left_path_input: Entity<InputState>,
@@ -296,7 +321,6 @@ struct CompareApp {
     comparison: Comparison,
     comparison_revision: u64,
     error: Option<String>,
-    scroll_beyond_last_line_rows: usize,
     last_left_scroll: f64,
     last_right_scroll: f64,
     left_anchor_scroll_y: f64,
@@ -304,7 +328,28 @@ struct CompareApp {
     last_scrolled_side: Option<Side>,
     pending_left_scroll: bool,
     pending_right_scroll: bool,
+}
+
+struct CompareApp {
+    tabs: Vec<ComparisonTab>,
+    active_tab: usize,
+    next_tab_id: usize,
+    scroll_beyond_last_line_rows: usize,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Deref for CompareApp {
+    type Target = ComparisonTab;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tabs[self.active_tab]
+    }
+}
+
+impl DerefMut for CompareApp {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tabs[self.active_tab]
+    }
 }
 
 impl CompareApp {
@@ -312,6 +357,25 @@ impl CompareApp {
         let scroll_beyond_last_line_rows = (f64::from(f32::from(window.bounds().size.height))
             / (2.0 * LINE_HEIGHT))
             .ceil() as usize;
+        let tab = Self::new_tab(0, window, cx, scroll_beyond_last_line_rows);
+        let mut app = Self {
+            tabs: vec![tab],
+            active_tab: 0,
+            next_tab_id: 1,
+            scroll_beyond_last_line_rows,
+            _subscriptions: Vec::new(),
+        };
+        app.recompute(cx);
+        app.bind_active_tab(cx);
+        app
+    }
+
+    fn new_tab(
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        scroll_beyond_last_line_rows: usize,
+    ) -> ComparisonTab {
         let left = cx.new(|cx| {
             EditorState::new(window, cx)
                 .line_number(true)
@@ -360,7 +424,8 @@ impl CompareApp {
             )
         });
 
-        let mut app = Self {
+        ComparisonTab {
+            id,
             left,
             right,
             left_path_input,
@@ -379,7 +444,6 @@ impl CompareApp {
             comparison: Comparison::default(),
             comparison_revision: 0,
             error: None,
-            scroll_beyond_last_line_rows,
             last_left_scroll: 0.0,
             last_right_scroll: 0.0,
             left_anchor_scroll_y: 0.0,
@@ -387,53 +451,148 @@ impl CompareApp {
             last_scrolled_side: None,
             pending_left_scroll: false,
             pending_right_scroll: false,
-            _subscriptions: Vec::new(),
-        };
-        app.recompute(cx);
+        }
+    }
 
-        let left_events = cx.subscribe(&app.left, |this, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.left_dirty = true;
-                this.last_modified_side = Some(Side::Left);
+    fn bind_active_tab(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id();
+        let left = self.left.clone();
+        let right = self.right.clone();
+        let left_events = cx.subscribe(&left, move |this, _, event, cx| {
+            if this.active_tab_id() == tab_id && matches!(event, InputEvent::Change) {
+                this.mark_dirty(Side::Left);
                 this.recompute(cx);
             }
         });
-        let right_events = cx.subscribe(&app.right, |this, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.right_dirty = true;
-                this.last_modified_side = Some(Side::Right);
+        let right_events = cx.subscribe(&right, move |this, _, event, cx| {
+            if this.active_tab_id() == tab_id && matches!(event, InputEvent::Change) {
+                this.mark_dirty(Side::Right);
                 this.recompute(cx);
             }
         });
         let compare_app = cx.entity();
-        let left_scroll = cx.observe(&app.left, {
+        let left_scroll = cx.observe(&left, {
             let compare_app = compare_app.clone();
             move |this, editor, cx| {
+                if this.active_tab_id() != tab_id {
+                    return;
+                }
                 this.observe_anchor_scroll(Side::Left, editor.read(cx).scroll_y_f64());
                 cx.notify();
                 let compare_app = compare_app.clone();
                 cx.defer(move |app| {
                     compare_app.update(app, |this, cx| {
-                        this.handle_editor_scroll_change(Side::Left, editor, cx);
+                        if this.active_tab_id() == tab_id {
+                            this.handle_editor_scroll_change(Side::Left, editor, cx);
+                        }
                     });
                 });
             }
         });
-        let right_scroll = cx.observe(&app.right, {
+        let right_scroll = cx.observe(&right, {
             let compare_app = compare_app.clone();
             move |this, editor, cx| {
+                if this.active_tab_id() != tab_id {
+                    return;
+                }
                 this.observe_anchor_scroll(Side::Right, editor.read(cx).scroll_y_f64());
                 cx.notify();
                 let compare_app = compare_app.clone();
                 cx.defer(move |app| {
                     compare_app.update(app, |this, cx| {
-                        this.handle_editor_scroll_change(Side::Right, editor, cx);
+                        if this.active_tab_id() == tab_id {
+                            this.handle_editor_scroll_change(Side::Right, editor, cx);
+                        }
                     });
                 });
             }
         });
-        app._subscriptions = vec![left_events, right_events, left_scroll, right_scroll];
-        app
+        self._subscriptions = vec![left_events, right_events, left_scroll, right_scroll];
+    }
+
+    fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        self._subscriptions.clear();
+        self.active_tab = index;
+        self.recompute(cx);
+        self.bind_active_tab(cx);
+        cx.notify();
+    }
+
+    fn active_tab_id(&self) -> usize {
+        self.tabs[self.active_tab].id
+    }
+
+    fn new_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = Self::new_tab(tab_id, window, cx, self.scroll_beyond_last_line_rows);
+        self._subscriptions.clear();
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.recompute(cx);
+        self.bind_active_tab(cx);
+        cx.notify();
+    }
+
+    fn request_close_tab(&mut self, tab_id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if !tab.left_dirty && !tab.right_dirty {
+            self.close_tab(tab_id, window, cx);
+            return;
+        }
+
+        let window_handle = window.window_handle();
+        let dialog = rfd::AsyncMessageDialog::new()
+            .set_title("Close comparison?")
+            .set_description("This comparison has unsaved edits. Close and discard them?")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .set_parent(window);
+        cx.spawn(async move |this, cx| {
+            if dialog.show().await != rfd::MessageDialogResult::Yes {
+                return;
+            }
+            if let Err(error) = cx.update_window(window_handle, move |_, window, app| {
+                if let Err(error) = this.update(app, |this, cx| this.close_tab(tab_id, window, cx))
+                {
+                    eprintln!("Could not close the comparison tab: {error}");
+                }
+            }) {
+                eprintln!("Could not confirm closing the comparison tab: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn close_tab(&mut self, tab_id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        self._subscriptions.clear();
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs.push(Self::new_tab(
+                id,
+                window,
+                cx,
+                self.scroll_beyond_last_line_rows,
+            ));
+            self.active_tab = 0;
+        } else if index < self.active_tab {
+            self.active_tab -= 1;
+        } else if index == self.active_tab {
+            self.active_tab = index.min(self.tabs.len() - 1);
+        }
+        self.recompute(cx);
+        self.bind_active_tab(cx);
+        cx.notify();
     }
 
     fn text(&self, side: Side, cx: &App) -> String {
@@ -451,23 +610,8 @@ impl CompareApp {
         self.last_modified_side = Some(side);
     }
 
-    fn mark_clean(&mut self, side: Side) {
-        match side {
-            Side::Left => self.left_dirty = false,
-            Side::Right => self.right_dirty = false,
-        }
-        if self.last_modified_side == Some(side) {
-            self.last_modified_side = if self.left_dirty {
-                Some(Side::Left)
-            } else if self.right_dirty {
-                Some(Side::Right)
-            } else {
-                None
-            };
-        }
-    }
-
     fn save_modified(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id();
         let Some(side) = modified_side(self.left_dirty, self.right_dirty, self.last_modified_side)
         else {
             return;
@@ -492,10 +636,16 @@ impl CompareApp {
             let update_result = cx.update_window(window_handle, move |_, _, app| match result {
                 Ok(()) => {
                     if let Err(error) = this.update(app, |this, cx| {
-                        if this.text(side, cx) == saved_contents {
-                            this.mark_clean(side);
+                        if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                            let text = match side {
+                                Side::Left => tab.left.read(cx).value().to_string(),
+                                Side::Right => tab.right.read(cx).value().to_string(),
+                            };
+                            if text == saved_contents {
+                                mark_tab_clean(tab, side);
+                            }
+                            tab.error = None;
                         }
-                        this.error = None;
                         cx.notify();
                     }) {
                         eprintln!("Could not update save status: {error}");
@@ -504,7 +654,9 @@ impl CompareApp {
                 Err(error) => {
                     let message = format!("Could not save {}: {error}", path.display());
                     if let Err(error) = this.update(app, |this, cx| {
-                        this.error = Some(message);
+                        if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                            tab.error = Some(message);
+                        }
                         cx.notify();
                     }) {
                         eprintln!("Could not report the save error: {error}");
@@ -530,6 +682,7 @@ impl CompareApp {
             return;
         }
         self.load_path(
+            self.active_tab_id(),
             side,
             PathBuf::from(path_text.trim()),
             window.window_handle(),
@@ -636,16 +789,17 @@ impl CompareApp {
     }
 
     fn observe_anchor_scroll(&mut self, side: Side, scroll_y: f64) {
+        let tab = &mut self.tabs[self.active_tab];
         let (anchor_scroll, last_scroll, pending_scroll) = match side {
             Side::Left => (
-                &mut self.left_anchor_scroll_y,
-                &mut self.last_left_scroll,
-                &mut self.pending_left_scroll,
+                &mut tab.left_anchor_scroll_y,
+                &mut tab.last_left_scroll,
+                &mut tab.pending_left_scroll,
             ),
             Side::Right => (
-                &mut self.right_anchor_scroll_y,
-                &mut self.last_right_scroll,
-                &mut self.pending_right_scroll,
+                &mut tab.right_anchor_scroll_y,
+                &mut tab.last_right_scroll,
+                &mut tab.pending_right_scroll,
             ),
         };
         if *pending_scroll {
@@ -668,6 +822,7 @@ impl CompareApp {
     }
 
     fn recompute(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id();
         self.comparison_revision = self.comparison_revision.wrapping_add(1);
         let revision = self.comparison_revision;
         let left_text = self.text(Side::Left, cx);
@@ -678,7 +833,9 @@ impl CompareApp {
                 .timer(Duration::from_millis(100))
                 .await;
 
-            let is_current = match this.update(cx, |this, _| this.comparison_revision == revision) {
+            let is_current = match this.update(cx, |this, _| {
+                this.active_tab_id() == tab_id && this.comparison_revision == revision
+            }) {
                 Ok(is_current) => is_current,
                 Err(error) => {
                     eprintln!("Could not check whether the comparison is current: {error}");
@@ -695,7 +852,7 @@ impl CompareApp {
                 .await;
 
             if let Err(error) = this.update(cx, |this, cx| {
-                if this.comparison_revision == revision {
+                if this.active_tab_id() == tab_id && this.comparison_revision == revision {
                     this.apply_comparison(comparison, cx);
                 }
             }) {
@@ -763,28 +920,33 @@ impl CompareApp {
         cx: &mut Context<Self>,
     ) {
         let source_y = editor.read(cx).scroll_y_f64();
-        let (last_scroll, pending_scroll) = match side {
-            Side::Left => (self.last_left_scroll, &mut self.pending_left_scroll),
-            Side::Right => (self.last_right_scroll, &mut self.pending_right_scroll),
-        };
-        if *pending_scroll {
-            if (source_y - last_scroll).abs() >= 0.5 {
-                match side {
-                    Side::Left => {
-                        self.last_left_scroll = source_y;
-                        self.left_anchor_scroll_y = source_y;
+        let return_early = {
+            let tab = &mut self.tabs[self.active_tab];
+            let (last_scroll, pending_scroll) = match side {
+                Side::Left => (tab.last_left_scroll, &mut tab.pending_left_scroll),
+                Side::Right => (tab.last_right_scroll, &mut tab.pending_right_scroll),
+            };
+            if *pending_scroll {
+                if (source_y - last_scroll).abs() >= 0.5 {
+                    match side {
+                        Side::Left => {
+                            tab.last_left_scroll = source_y;
+                            tab.left_anchor_scroll_y = source_y;
+                        }
+                        Side::Right => {
+                            tab.last_right_scroll = source_y;
+                            tab.right_anchor_scroll_y = source_y;
+                        }
                     }
-                    Side::Right => {
-                        self.last_right_scroll = source_y;
-                        self.right_anchor_scroll_y = source_y;
-                    }
+                    *pending_scroll = false;
+                    cx.notify();
                 }
-                *pending_scroll = false;
-                cx.notify();
+                true
+            } else {
+                (source_y - last_scroll).abs() < 0.5
             }
-            return;
-        }
-        if (source_y - last_scroll).abs() < 0.5 {
+        };
+        if return_early {
             return;
         }
 
@@ -855,14 +1017,15 @@ impl CompareApp {
     }
 
     fn open_file(&mut self, side: Side, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id();
         cx.spawn(async move |this, cx| {
             let Some(file) = rfd::AsyncFileDialog::new().pick_file().await else {
                 return;
             };
             let path = file.path().to_path_buf();
-            if let Err(error) =
-                this.update(cx, |this, cx| this.load_path(side, path, window_handle, cx))
-            {
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.load_path(tab_id, side, path, window_handle, cx)
+            }) {
                 eprintln!("Could not start loading the selected file: {error}");
             }
         })
@@ -871,6 +1034,7 @@ impl CompareApp {
 
     fn load_path(
         &mut self,
+        tab_id: usize,
         side: Side,
         path: PathBuf,
         window_handle: AnyWindowHandle,
@@ -888,39 +1052,47 @@ impl CompareApp {
                 cx.update_window(window_handle, move |_, window, app| match contents {
                     Ok(contents) => {
                         let entities = this.update(app, |this, cx| {
+                            let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                            else {
+                                return None;
+                            };
                             let (editor, path_input) = match side {
                                 Side::Left => {
-                                    this.left_path = Some(path.clone());
-                                    this.left_anchor_scroll_y = 0.0;
-                                    this.last_left_scroll = 0.0;
-                                    this.pending_left_scroll = false;
-                                    (this.left.clone(), this.left_path_input.clone())
+                                    tab.left_path = Some(path.clone());
+                                    tab.left_anchor_scroll_y = 0.0;
+                                    tab.last_left_scroll = 0.0;
+                                    tab.pending_left_scroll = false;
+                                    (tab.left.clone(), tab.left_path_input.clone())
                                 }
                                 Side::Right => {
-                                    this.right_path = Some(path.clone());
-                                    this.right_anchor_scroll_y = 0.0;
-                                    this.last_right_scroll = 0.0;
-                                    this.pending_right_scroll = false;
-                                    (this.right.clone(), this.right_path_input.clone())
+                                    tab.right_path = Some(path.clone());
+                                    tab.right_anchor_scroll_y = 0.0;
+                                    tab.last_right_scroll = 0.0;
+                                    tab.pending_right_scroll = false;
+                                    (tab.right.clone(), tab.right_path_input.clone())
                                 }
                             };
-                            this.mark_clean(side);
-                            this.error = None;
+                            mark_tab_clean(tab, side);
+                            tab.error = None;
                             cx.notify();
-                            (editor, path_input)
+                            Some((editor, path_input))
                         });
                         match entities {
-                            Ok((editor, path_input)) => {
+                            Ok(Some((editor, path_input))) => {
                                 editor
                                     .update(app, |state, cx| state.set_value(contents, window, cx));
                                 path_input.update(app, |state, cx| {
                                     state.set_value(display_path, window, cx)
                                 });
-                                if let Err(error) = this.update(app, |this, cx| this.recompute(cx))
-                                {
+                                if let Err(error) = this.update(app, |this, cx| {
+                                    if this.active_tab_id() == tab_id {
+                                        this.recompute(cx);
+                                    }
+                                }) {
                                     eprintln!("Could not compare the loaded files: {error}");
                                 }
                             }
+                            Ok(None) => {}
                             Err(error) => {
                                 eprintln!(
                                     "Could not update the selected file in the editor: {error}"
@@ -931,7 +1103,9 @@ impl CompareApp {
                     Err(error) => {
                         let message = format!("Could not open {display_path}: {error}");
                         if let Err(error) = this.update(app, |this, cx| {
-                            this.error = Some(message);
+                            if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                                tab.error = Some(message);
+                            }
                             cx.notify();
                         }) {
                             eprintln!("Could not report the file read error: {error}");
@@ -1169,6 +1343,55 @@ impl CompareApp {
 
 impl Render for CompareApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab_count = self.tabs.len();
+        let active_tab = self.active_tab;
+        let tab_elements = (0..tab_count)
+            .map(|index| {
+                let selected = active_tab == index;
+                let tab_id = self.tabs[index].id;
+                div()
+                    .id(format!("comparison-tab-{index}"))
+                    .px_4()
+                    .py_2()
+                    .rounded_t_md()
+                    .bg(if selected {
+                        rgb(0x1b2531)
+                    } else {
+                        rgb(0x11151c)
+                    })
+                    .text_sm()
+                    .text_color(if selected {
+                        rgb(0xf0f4fa)
+                    } else {
+                        rgb(0x91a0b2)
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(format!("comparison-tab-select-{tab_id}"))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.activate_tab(index, cx);
+                                    }))
+                                    .child(format!("Comparison {}", index + 1)),
+                            )
+                            .child(
+                                Button::new(format!("close-comparison-{tab_id}"))
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Close)
+                                    .tooltip("Close comparison")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_close_tab(tab_id, window, cx);
+                                    })),
+                            ),
+                    )
+            })
+            .collect::<Vec<_>>();
         let line_height = self
             .left
             .read(cx)
@@ -1344,7 +1567,10 @@ impl Render for CompareApp {
                                     .ghost()
                                     .compact()
                                     .icon(IconName::FilePlus)
-                                    .tooltip("New comparison"),
+                                    .tooltip("New comparison")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_comparison(window, cx);
+                                    })),
                             )
                             .child(
                                 Button::new("open-comparison")
@@ -1392,6 +1618,18 @@ impl Render for CompareApp {
                             .text_color(rgb(0xaec0d5))
                             .child(format!("{change_count} blocks")),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_1()
+                    .px_4()
+                    .pt_2()
+                    .bg(rgb(0x0c1016))
+                    .border_b_1()
+                    .border_color(rgb(0x252c37))
+                    .children(tab_elements),
             )
             .child(
                 div()

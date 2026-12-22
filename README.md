@@ -8,8 +8,12 @@ A native, side-by-side text comparison app built with GPUI Kit (GPUI).
 cargo run
 ```
 
-The top toolbar includes New, Open, and Save comparison buttons reserved for
-future functionality, plus Previous and Next buttons for navigating differences.
+Click **New comparison** in the top toolbar to open a fresh comparison tab.
+Switching tabs preserves each comparison's text, paths, differences, and scroll
+positions. Use the **×** on a tab to close it; tabs with unsaved edits ask for
+confirmation before discarding them. Closing the final tab opens a fresh blank
+comparison. Open and Save comparison buttons are reserved for future
+functionality. Previous and Next navigate differences.
 
 Use **Open file** on either side, or paste a file path into that pane's path
 field and press Enter. You can also click an editor and paste/type text. Changed
