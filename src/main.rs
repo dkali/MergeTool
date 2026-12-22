@@ -1,0 +1,1593 @@
+mod diff;
+
+use std::{cell::RefCell, fs, ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+
+use diff::{Comparison, LINE_HEIGHT};
+use gpui_kit::{
+    assets::IconName,
+    component::button::{Button, ButtonVariants},
+    component::input::{
+        Editor, EditorState, Enter, Input, InputEvent, InputState, LineDecoration,
+        LineDecorationCollection, LineDecorationProvider,
+    },
+    prelude::*,
+    *,
+};
+
+const PANE_HEADER_HEIGHT: f32 = 49.0;
+
+fn line_height(state: &EditorState) -> f64 {
+    state
+        .line_height()
+        .map(f32::from)
+        .unwrap_or(LINE_HEIGHT as f32) as f64
+}
+
+fn editor_viewport_height(state: &EditorState) -> f64 {
+    f64::from(f32::from(state.input_bounds().size.height))
+}
+
+fn center_display_row(state: &EditorState, scroll_y: f64) -> f64 {
+    (-scroll_y + editor_viewport_height(state) / 2.0).max(0.0) / line_height(state)
+}
+
+fn center_buffer_line_at(state: &EditorState, scroll_y: f64) -> usize {
+    let display_map = state.display_map();
+    let display_row_count = display_map.display_row_count();
+    if display_row_count == 0 {
+        return 1;
+    }
+    display_map.display_row_to_buffer_line(
+        (center_display_row(state, scroll_y).floor() as usize).min(display_row_count - 1),
+    ) + 1
+}
+
+fn scroll_y_to_center_buffer_line(state: &EditorState, buffer_line: usize) -> f64 {
+    let display_row = state.display_map().buffer_line_to_display_row(buffer_line) as f64;
+    -((display_row + 0.5) * line_height(state) - editor_viewport_height(state) / 2.0)
+}
+
+fn buffer_line_center_y(state: &EditorState, buffer_line: usize, scroll_y: f64) -> f64 {
+    let display_row = state.display_map().buffer_line_to_display_row(buffer_line);
+    display_row as f64 * line_height(state) + scroll_y + line_height(state) / 2.0
+}
+
+fn mapped_scroll_y(
+    comparison: &Comparison,
+    side: Side,
+    source: &EditorState,
+    target: &EditorState,
+    source_y: f64,
+) -> f64 {
+    let source_map = source.display_map();
+    let target_map = target.display_map();
+    let source_row = center_display_row(source, source_y);
+    let source_row_count = source_map.display_row_count();
+    let target_row_count = target_map.display_row_count();
+    if source_row_count == 0 || target_row_count == 0 {
+        return source_y;
+    }
+
+    let target_row = if source_row >= source_row_count as f64 {
+        target_row_count as f64 + source_row - source_row_count as f64
+    } else {
+        let buffer_line = source_map.display_row_to_buffer_line(source_row.floor() as usize);
+        let line_progress = source_map
+            .buffer_line_to_display_row_range(buffer_line)
+            .map(|range| {
+                ((source_row - range.start as f64) / (range.end - range.start) as f64)
+                    .clamp(0.0, 1.0)
+            })
+            .unwrap_or(0.0);
+        let target_line = match side {
+            Side::Left => comparison.left_buffer_line_target(buffer_line),
+            Side::Right => comparison.right_buffer_line_target(buffer_line),
+        };
+        match target_map.buffer_line_to_display_row_range(target_line) {
+            Some(range) => range.start as f64 + line_progress * (range.end - range.start) as f64,
+            None => target_map.buffer_line_to_display_row(target_line) as f64,
+        }
+    };
+
+    -(target_row * line_height(target) - editor_viewport_height(target) / 2.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+enum MergeAction {
+    Replace,
+    InsertBefore,
+    InsertAfter,
+}
+
+fn modified_side(
+    left_dirty: bool,
+    right_dirty: bool,
+    last_modified_side: Option<Side>,
+) -> Option<Side> {
+    match (left_dirty, right_dirty) {
+        (false, false) => None,
+        (true, false) => Some(Side::Left),
+        (false, true) => Some(Side::Right),
+        (true, true) => Some(last_modified_side.unwrap_or(Side::Left)),
+    }
+}
+
+fn merge_action(modifiers: Modifiers) -> MergeAction {
+    if modifiers.shift {
+        MergeAction::InsertBefore
+    } else if (cfg!(target_os = "windows") && modifiers.alt)
+        || (!cfg!(target_os = "windows") && modifiers.platform)
+    {
+        MergeAction::InsertAfter
+    } else {
+        MergeAction::Replace
+    }
+}
+
+fn nearest_difference_line(
+    comparison: &Comparison,
+    side: Side,
+    center_line: usize,
+    forward: bool,
+) -> Option<usize> {
+    comparison
+        .anchors
+        .iter()
+        .map(|anchor| match side {
+            Side::Left => anchor.left_line,
+            Side::Right => anchor.right_line,
+        })
+        .filter(|line| {
+            if forward {
+                *line > center_line
+            } else {
+                *line < center_line
+            }
+        })
+        .reduce(|nearest, line| {
+            if forward {
+                nearest.min(line)
+            } else {
+                nearest.max(line)
+            }
+        })
+}
+
+fn line_offsets(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut offsets = vec![0];
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' => {
+                index += 1;
+                if bytes.get(index) == Some(&b'\n') {
+                    index += 1;
+                }
+                offsets.push(index);
+            }
+            b'\n' => {
+                index += 1;
+                offsets.push(index);
+            }
+            _ => index += 1,
+        }
+    }
+    if offsets.last().copied() != Some(text.len()) {
+        offsets.push(text.len());
+    }
+    offsets
+}
+
+fn line_slice(text: &str, range: Range<usize>) -> &str {
+    let offsets = line_offsets(text);
+    let start = offsets.get(range.start).copied().unwrap_or(text.len());
+    let end = offsets.get(range.end).copied().unwrap_or(text.len());
+    &text[start.min(end)..end]
+}
+
+fn line_ending(text: &str) -> Option<&'static str> {
+    if text.contains("\r\n") {
+        Some("\r\n")
+    } else if text.contains('\n') {
+        Some("\n")
+    } else if text.contains('\r') {
+        Some("\r")
+    } else {
+        None
+    }
+}
+
+fn starts_with_line_ending(text: &str) -> bool {
+    text.starts_with('\n') || text.starts_with('\r')
+}
+
+fn ends_with_line_ending(text: &str) -> bool {
+    text.ends_with('\n') || text.ends_with('\r')
+}
+
+fn splice_lines(text: &str, range: Range<usize>, replacement: &str) -> String {
+    let offsets = line_offsets(text);
+    let start = offsets.get(range.start).copied().unwrap_or(text.len());
+    let end = offsets.get(range.end).copied().unwrap_or(text.len());
+    let prefix = &text[..start.min(end)];
+    let suffix = &text[end.max(start)..];
+    let separator = line_ending(text)
+        .or_else(|| line_ending(replacement))
+        .unwrap_or("\n");
+    let mut replacement = replacement.to_string();
+    if !prefix.is_empty()
+        && !replacement.is_empty()
+        && !ends_with_line_ending(prefix)
+        && !starts_with_line_ending(&replacement)
+    {
+        replacement.insert_str(0, separator);
+    }
+    if !replacement.is_empty()
+        && !suffix.is_empty()
+        && !ends_with_line_ending(&replacement)
+        && !starts_with_line_ending(suffix)
+    {
+        replacement.push_str(separator);
+    }
+    format!("{prefix}{replacement}{suffix}")
+}
+
+struct ChangedRows {
+    rows: Rc<RefCell<Vec<usize>>>,
+    anchor_rows: Rc<RefCell<Vec<usize>>>,
+    icon: &'static str,
+    color: Hsla,
+    changed_icon_color: Hsla,
+    anchor_color: Hsla,
+}
+
+impl LineDecorationProvider for ChangedRows {
+    fn line_decorations(&self, rows: std::ops::Range<usize>, _: &App) -> Vec<LineDecoration> {
+        let changed = self.rows.borrow();
+        let anchors = self.anchor_rows.borrow();
+        rows.filter_map(|row| {
+            let is_changed = changed.binary_search(&row).is_ok();
+            let is_anchor = anchors.binary_search(&row).is_ok();
+            if !is_changed && !is_anchor {
+                return None;
+            }
+            let mut decoration = LineDecoration::new(row);
+            if is_changed {
+                decoration = decoration
+                    .with_background(self.color)
+                    .with_gutter_icon(self.icon, self.changed_icon_color);
+            }
+            if is_anchor && !is_changed {
+                decoration = decoration.with_gutter_icon(self.icon, self.anchor_color);
+            }
+            Some(decoration)
+        })
+        .collect()
+    }
+
+    fn has_gutter_icons(&self) -> bool {
+        true
+    }
+}
+
+struct CompareApp {
+    left: Entity<EditorState>,
+    right: Entity<EditorState>,
+    left_path_input: Entity<InputState>,
+    right_path_input: Entity<InputState>,
+    left_path: Option<PathBuf>,
+    right_path: Option<PathBuf>,
+    left_dirty: bool,
+    right_dirty: bool,
+    last_modified_side: Option<Side>,
+    left_rows: Rc<RefCell<Vec<usize>>>,
+    right_rows: Rc<RefCell<Vec<usize>>>,
+    left_anchor_rows: Rc<RefCell<Vec<usize>>>,
+    right_anchor_rows: Rc<RefCell<Vec<usize>>>,
+    left_decorations: LineDecorationCollection,
+    right_decorations: LineDecorationCollection,
+    comparison: Comparison,
+    comparison_revision: u64,
+    error: Option<String>,
+    scroll_beyond_last_line_rows: usize,
+    last_left_scroll: f64,
+    last_right_scroll: f64,
+    left_anchor_scroll_y: f64,
+    right_anchor_scroll_y: f64,
+    last_scrolled_side: Option<Side>,
+    pending_left_scroll: bool,
+    pending_right_scroll: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl CompareApp {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let scroll_beyond_last_line_rows = (f64::from(f32::from(window.bounds().size.height))
+            / (2.0 * LINE_HEIGHT))
+            .ceil() as usize;
+        let left = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(true)
+                .scroll_beyond_last_line(Some(scroll_beyond_last_line_rows))
+                .placeholder("Paste or type the original text here...")
+        });
+        let right = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(true)
+                .scroll_beyond_last_line(Some(scroll_beyond_last_line_rows))
+                .placeholder("Paste or type the comparison text here...")
+        });
+        let left_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Path to original file · Enter"));
+        let right_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Path to comparison file · Enter"));
+
+        let left_rows = Rc::new(RefCell::new(Vec::new()));
+        let right_rows = Rc::new(RefCell::new(Vec::new()));
+        let left_anchor_rows = Rc::new(RefCell::new(Vec::new()));
+        let right_anchor_rows = Rc::new(RefCell::new(Vec::new()));
+        let left_decorations = left.update(cx, |state, cx| {
+            state.create_line_decorations_collection(
+                Rc::new(ChangedRows {
+                    rows: left_rows.clone(),
+                    anchor_rows: left_anchor_rows.clone(),
+                    icon: "icons/arrow-right.svg",
+                    color: hsla(0.01, 0.72, 0.45, 0.23),
+                    changed_icon_color: hsla(0.01, 0.72, 0.68, 1.0),
+                    anchor_color: hsla(0.58, 0.70, 0.62, 1.0),
+                }),
+                cx,
+            )
+        });
+        let right_decorations = right.update(cx, |state, cx| {
+            state.create_line_decorations_collection(
+                Rc::new(ChangedRows {
+                    rows: right_rows.clone(),
+                    anchor_rows: right_anchor_rows.clone(),
+                    icon: "icons/arrow-left.svg",
+                    color: hsla(0.37, 0.62, 0.40, 0.23),
+                    changed_icon_color: hsla(0.37, 0.62, 0.58, 1.0),
+                    anchor_color: hsla(0.58, 0.70, 0.62, 1.0),
+                }),
+                cx,
+            )
+        });
+
+        let mut app = Self {
+            left,
+            right,
+            left_path_input,
+            right_path_input,
+            left_path: None,
+            right_path: None,
+            left_dirty: false,
+            right_dirty: false,
+            last_modified_side: None,
+            left_rows,
+            right_rows,
+            left_anchor_rows,
+            right_anchor_rows,
+            left_decorations,
+            right_decorations,
+            comparison: Comparison::default(),
+            comparison_revision: 0,
+            error: None,
+            scroll_beyond_last_line_rows,
+            last_left_scroll: 0.0,
+            last_right_scroll: 0.0,
+            left_anchor_scroll_y: 0.0,
+            right_anchor_scroll_y: 0.0,
+            last_scrolled_side: None,
+            pending_left_scroll: false,
+            pending_right_scroll: false,
+            _subscriptions: Vec::new(),
+        };
+        app.recompute(cx);
+
+        let left_events = cx.subscribe(&app.left, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.left_dirty = true;
+                this.last_modified_side = Some(Side::Left);
+                this.recompute(cx);
+            }
+        });
+        let right_events = cx.subscribe(&app.right, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.right_dirty = true;
+                this.last_modified_side = Some(Side::Right);
+                this.recompute(cx);
+            }
+        });
+        let compare_app = cx.entity();
+        let left_scroll = cx.observe(&app.left, {
+            let compare_app = compare_app.clone();
+            move |this, editor, cx| {
+                this.observe_anchor_scroll(Side::Left, editor.read(cx).scroll_y_f64());
+                cx.notify();
+                let compare_app = compare_app.clone();
+                cx.defer(move |app| {
+                    compare_app.update(app, |this, cx| {
+                        this.handle_editor_scroll_change(Side::Left, editor, cx);
+                    });
+                });
+            }
+        });
+        let right_scroll = cx.observe(&app.right, {
+            let compare_app = compare_app.clone();
+            move |this, editor, cx| {
+                this.observe_anchor_scroll(Side::Right, editor.read(cx).scroll_y_f64());
+                cx.notify();
+                let compare_app = compare_app.clone();
+                cx.defer(move |app| {
+                    compare_app.update(app, |this, cx| {
+                        this.handle_editor_scroll_change(Side::Right, editor, cx);
+                    });
+                });
+            }
+        });
+        app._subscriptions = vec![left_events, right_events, left_scroll, right_scroll];
+        app
+    }
+
+    fn text(&self, side: Side, cx: &App) -> String {
+        match side {
+            Side::Left => self.left.read(cx).value().to_string(),
+            Side::Right => self.right.read(cx).value().to_string(),
+        }
+    }
+
+    fn mark_dirty(&mut self, side: Side) {
+        match side {
+            Side::Left => self.left_dirty = true,
+            Side::Right => self.right_dirty = true,
+        }
+        self.last_modified_side = Some(side);
+    }
+
+    fn mark_clean(&mut self, side: Side) {
+        match side {
+            Side::Left => self.left_dirty = false,
+            Side::Right => self.right_dirty = false,
+        }
+        if self.last_modified_side == Some(side) {
+            self.last_modified_side = if self.left_dirty {
+                Some(Side::Left)
+            } else if self.right_dirty {
+                Some(Side::Right)
+            } else {
+                None
+            };
+        }
+    }
+
+    fn save_modified(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        let Some(side) = modified_side(self.left_dirty, self.right_dirty, self.last_modified_side)
+        else {
+            return;
+        };
+        let path = match side {
+            Side::Left => self.left_path.clone(),
+            Side::Right => self.right_path.clone(),
+        };
+        let Some(path) = path else {
+            self.error = Some("Cannot save: no file is loaded for the modified pane".to_string());
+            cx.notify();
+            return;
+        };
+        let contents = self.text(side, cx);
+        let saved_contents = contents.clone();
+        cx.spawn(async move |this, cx| {
+            let write_path = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { fs::write(write_path, contents) })
+                .await;
+            let update_result = cx.update_window(window_handle, move |_, _, app| match result {
+                Ok(()) => {
+                    if let Err(error) = this.update(app, |this, cx| {
+                        if this.text(side, cx) == saved_contents {
+                            this.mark_clean(side);
+                        }
+                        this.error = None;
+                        cx.notify();
+                    }) {
+                        eprintln!("Could not update save status: {error}");
+                    }
+                }
+                Err(error) => {
+                    let message = format!("Could not save {}: {error}", path.display());
+                    if let Err(error) = this.update(app, |this, cx| {
+                        this.error = Some(message);
+                        cx.notify();
+                    }) {
+                        eprintln!("Could not report the save error: {error}");
+                    }
+                }
+            });
+            if let Err(error) = update_result {
+                eprintln!("Could not update the save result: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn load_path_from_input(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        let path_input = match side {
+            Side::Left => &self.left_path_input,
+            Side::Right => &self.right_path_input,
+        };
+        let path_text = path_input.read(cx).value().to_string();
+        if path_text.trim().is_empty() {
+            self.error = Some("Enter a file path before loading".to_string());
+            cx.notify();
+            return;
+        }
+        self.load_path(
+            side,
+            PathBuf::from(path_text.trim()),
+            window.window_handle(),
+            cx,
+        );
+    }
+
+    fn apply_anchor_merge(
+        &mut self,
+        destination_side: Side,
+        anchor: &diff::Anchor,
+        action: MergeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (source_side, source_range, destination_range) = match destination_side {
+            Side::Left => (Side::Right, &anchor.right_range, &anchor.left_range),
+            Side::Right => (Side::Left, &anchor.left_range, &anchor.right_range),
+        };
+        let source = self.text(source_side, cx);
+        let destination = self.text(destination_side, cx);
+        let replacement = line_slice(&source, source_range.clone());
+        let edit_range = match action {
+            MergeAction::Replace => destination_range.clone(),
+            MergeAction::InsertBefore => destination_range.start..destination_range.start,
+            MergeAction::InsertAfter => destination_range.end..destination_range.end,
+        };
+        let updated = splice_lines(&destination, edit_range, replacement);
+        let editor = match destination_side {
+            Side::Left => self.left.clone(),
+            Side::Right => self.right.clone(),
+        };
+        let previous_scroll_y = editor.read(cx).scroll_y_f64();
+        match destination_side {
+            Side::Left => {
+                self.left_anchor_scroll_y = previous_scroll_y;
+                self.last_left_scroll = 0.0;
+                self.pending_left_scroll = previous_scroll_y.abs() >= 0.5;
+            }
+            Side::Right => {
+                self.right_anchor_scroll_y = previous_scroll_y;
+                self.last_right_scroll = 0.0;
+                self.pending_right_scroll = previous_scroll_y.abs() >= 0.5;
+            }
+        }
+        editor.update(cx, |state, cx| {
+            state.set_value(updated, window, cx);
+            state.set_scroll_y_f64(previous_scroll_y, cx);
+        });
+        self.mark_dirty(destination_side);
+        self.error = None;
+        self.recompute(cx);
+    }
+
+    fn navigate_difference(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let side = self.last_scrolled_side.unwrap_or(Side::Left);
+        let editor = match side {
+            Side::Left => self.left.clone(),
+            Side::Right => self.right.clone(),
+        };
+        let center_line = {
+            let state = editor.read(cx);
+            center_buffer_line_at(&state, state.scroll_y_f64()).saturating_sub(1)
+        };
+        let Some(target_line) =
+            nearest_difference_line(&self.comparison, side, center_line, forward)
+        else {
+            return;
+        };
+        let target_y = scroll_y_to_center_buffer_line(&editor.read(cx), target_line);
+        let target_editor = match side {
+            Side::Left => self.right.clone(),
+            Side::Right => self.left.clone(),
+        };
+        let previous_source_y = editor.read(cx).scroll_y_f64();
+        let previous_target_y = target_editor.read(cx).scroll_y_f64();
+        let target_scroll_y = {
+            let source = editor.read(cx);
+            let target = target_editor.read(cx);
+            mapped_scroll_y(&self.comparison, side, &source, &target, target_y)
+        };
+        self.last_scrolled_side = Some(side);
+        match side {
+            Side::Left => {
+                self.left_anchor_scroll_y = target_y;
+                self.right_anchor_scroll_y = target_scroll_y;
+                self.last_left_scroll = previous_source_y;
+                self.last_right_scroll = previous_target_y;
+                self.pending_left_scroll = (target_y - previous_source_y).abs() >= 0.5;
+                self.pending_right_scroll = (target_scroll_y - previous_target_y).abs() >= 0.5;
+            }
+            Side::Right => {
+                self.right_anchor_scroll_y = target_y;
+                self.left_anchor_scroll_y = target_scroll_y;
+                self.last_right_scroll = previous_source_y;
+                self.last_left_scroll = previous_target_y;
+                self.pending_right_scroll = (target_y - previous_source_y).abs() >= 0.5;
+                self.pending_left_scroll = (target_scroll_y - previous_target_y).abs() >= 0.5;
+            }
+        }
+        editor.update(cx, |state, cx| state.set_scroll_y_f64(target_y, cx));
+        target_editor.update(cx, |state, cx| state.set_scroll_y_f64(target_scroll_y, cx));
+        cx.notify();
+    }
+
+    fn observe_anchor_scroll(&mut self, side: Side, scroll_y: f64) {
+        let (anchor_scroll, last_scroll, pending_scroll) = match side {
+            Side::Left => (
+                &mut self.left_anchor_scroll_y,
+                &mut self.last_left_scroll,
+                &mut self.pending_left_scroll,
+            ),
+            Side::Right => (
+                &mut self.right_anchor_scroll_y,
+                &mut self.last_right_scroll,
+                &mut self.pending_right_scroll,
+            ),
+        };
+        if *pending_scroll {
+            if (scroll_y - *last_scroll).abs() >= 0.5 {
+                *last_scroll = scroll_y;
+                *anchor_scroll = scroll_y;
+                *pending_scroll = false;
+            }
+        } else {
+            *anchor_scroll = scroll_y;
+        }
+    }
+
+    fn center_line_number(&self, side: Side, cx: &App) -> usize {
+        let state = match side {
+            Side::Left => self.left.read(cx),
+            Side::Right => self.right.read(cx),
+        };
+        center_buffer_line_at(&state, state.scroll_y_f64())
+    }
+
+    fn recompute(&mut self, cx: &mut Context<Self>) {
+        self.comparison_revision = self.comparison_revision.wrapping_add(1);
+        let revision = self.comparison_revision;
+        let left_text = self.text(Side::Left, cx);
+        let right_text = self.text(Side::Right, cx);
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+
+            let is_current = match this.update(cx, |this, _| this.comparison_revision == revision) {
+                Ok(is_current) => is_current,
+                Err(error) => {
+                    eprintln!("Could not check whether the comparison is current: {error}");
+                    return;
+                }
+            };
+            if !is_current {
+                return;
+            }
+
+            let comparison = cx
+                .background_executor()
+                .spawn(async move { Comparison::new(&left_text, &right_text) })
+                .await;
+
+            if let Err(error) = this.update(cx, |this, cx| {
+                if this.comparison_revision == revision {
+                    this.apply_comparison(comparison, cx);
+                }
+            }) {
+                eprintln!("Could not apply the text comparison: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn apply_comparison(&mut self, comparison: Comparison, cx: &mut Context<Self>) {
+        self.comparison = comparison;
+        *self.left_rows.borrow_mut() = self.comparison.left_changed.clone();
+        *self.right_rows.borrow_mut() = self.comparison.right_changed.clone();
+        *self.left_anchor_rows.borrow_mut() = self.comparison.left_anchor_rows.clone();
+        *self.right_anchor_rows.borrow_mut() = self.comparison.right_anchor_rows.clone();
+        self.left_decorations.set_provider(
+            Rc::new(ChangedRows {
+                rows: self.left_rows.clone(),
+                anchor_rows: self.left_anchor_rows.clone(),
+                icon: "icons/arrow-right.svg",
+                color: hsla(0.01, 0.72, 0.45, 0.23),
+                changed_icon_color: hsla(0.01, 0.72, 0.68, 1.0),
+                anchor_color: hsla(0.58, 0.70, 0.62, 1.0),
+            }),
+            cx,
+        );
+        self.right_decorations.set_provider(
+            Rc::new(ChangedRows {
+                rows: self.right_rows.clone(),
+                anchor_rows: self.right_anchor_rows.clone(),
+                icon: "icons/arrow-left.svg",
+                color: hsla(0.37, 0.62, 0.40, 0.23),
+                changed_icon_color: hsla(0.37, 0.62, 0.58, 1.0),
+                anchor_color: hsla(0.58, 0.70, 0.62, 1.0),
+            }),
+            cx,
+        );
+        self.resync_after_comparison(cx);
+        cx.notify();
+    }
+
+    fn scroll_snapshot(&self, side: Side, cx: &App) -> (Entity<EditorState>, f64) {
+        let editor = match side {
+            Side::Left => self.left.clone(),
+            Side::Right => self.right.clone(),
+        };
+        let scroll_y = editor.read(cx).scroll_y_f64();
+        (editor, scroll_y)
+    }
+
+    fn resync_after_comparison(&mut self, cx: &mut Context<Self>) {
+        let Some(side) = self.last_scrolled_side else {
+            return;
+        };
+        let (editor, source_y) = self.scroll_snapshot(side, cx);
+        self.pending_left_scroll = false;
+        self.pending_right_scroll = false;
+        self.sync_scroll_to_target(side, editor, source_y, cx);
+    }
+
+    fn handle_editor_scroll_change(
+        &mut self,
+        side: Side,
+        editor: Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        let source_y = editor.read(cx).scroll_y_f64();
+        let (last_scroll, pending_scroll) = match side {
+            Side::Left => (self.last_left_scroll, &mut self.pending_left_scroll),
+            Side::Right => (self.last_right_scroll, &mut self.pending_right_scroll),
+        };
+        if *pending_scroll {
+            if (source_y - last_scroll).abs() >= 0.5 {
+                match side {
+                    Side::Left => {
+                        self.last_left_scroll = source_y;
+                        self.left_anchor_scroll_y = source_y;
+                    }
+                    Side::Right => {
+                        self.last_right_scroll = source_y;
+                        self.right_anchor_scroll_y = source_y;
+                    }
+                }
+                *pending_scroll = false;
+                cx.notify();
+            }
+            return;
+        }
+        if (source_y - last_scroll).abs() < 0.5 {
+            return;
+        }
+
+        self.last_scrolled_side = Some(side);
+        self.sync_scroll_to_target(side, editor, source_y, cx);
+    }
+
+    fn sync_scroll_to_target(
+        &mut self,
+        side: Side,
+        source_editor: Entity<EditorState>,
+        source_y: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let target_editor = match side {
+            Side::Left => self.right.clone(),
+            Side::Right => self.left.clone(),
+        };
+        let target_y = {
+            let source = source_editor.read(cx);
+            let target = target_editor.read(cx);
+            mapped_scroll_y(&self.comparison, side, &source, &target, source_y)
+        };
+        let target_current_y = target_editor.read(cx).scroll_y_f64();
+        match side {
+            Side::Left => self.pending_left_scroll = false,
+            Side::Right => self.pending_right_scroll = false,
+        }
+        if (target_y - target_current_y).abs() < 0.5 {
+            match side {
+                Side::Left => {
+                    self.last_left_scroll = source_y;
+                    self.last_right_scroll = target_current_y;
+                    self.left_anchor_scroll_y = source_y;
+                    self.right_anchor_scroll_y = target_y;
+                }
+                Side::Right => {
+                    self.last_right_scroll = source_y;
+                    self.last_left_scroll = target_current_y;
+                    self.right_anchor_scroll_y = source_y;
+                    self.left_anchor_scroll_y = target_y;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        match side {
+            Side::Left => {
+                self.last_left_scroll = source_y;
+                self.last_right_scroll = target_current_y;
+                self.left_anchor_scroll_y = source_y;
+                self.right_anchor_scroll_y = target_y;
+                self.pending_right_scroll = true;
+            }
+            Side::Right => {
+                self.last_right_scroll = source_y;
+                self.last_left_scroll = target_current_y;
+                self.right_anchor_scroll_y = source_y;
+                self.left_anchor_scroll_y = target_y;
+                self.pending_left_scroll = true;
+            }
+        }
+        cx.notify();
+
+        cx.defer(move |app| {
+            target_editor.update(app, |state, cx| state.set_scroll_y_f64(target_y, cx));
+        });
+    }
+
+    fn open_file(&mut self, side: Side, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let Some(file) = rfd::AsyncFileDialog::new().pick_file().await else {
+                return;
+            };
+            let path = file.path().to_path_buf();
+            if let Err(error) =
+                this.update(cx, |this, cx| this.load_path(side, path, window_handle, cx))
+            {
+                eprintln!("Could not start loading the selected file: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn load_path(
+        &mut self,
+        side: Side,
+        path: PathBuf,
+        window_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let read_path = path.clone();
+            let contents = cx
+                .background_executor()
+                .spawn(async move { fs::read_to_string(read_path) })
+                .await;
+            let display_path = path.display().to_string();
+
+            let update_result =
+                cx.update_window(window_handle, move |_, window, app| match contents {
+                    Ok(contents) => {
+                        let entities = this.update(app, |this, cx| {
+                            let (editor, path_input) = match side {
+                                Side::Left => {
+                                    this.left_path = Some(path.clone());
+                                    this.left_anchor_scroll_y = 0.0;
+                                    this.last_left_scroll = 0.0;
+                                    this.pending_left_scroll = false;
+                                    (this.left.clone(), this.left_path_input.clone())
+                                }
+                                Side::Right => {
+                                    this.right_path = Some(path.clone());
+                                    this.right_anchor_scroll_y = 0.0;
+                                    this.last_right_scroll = 0.0;
+                                    this.pending_right_scroll = false;
+                                    (this.right.clone(), this.right_path_input.clone())
+                                }
+                            };
+                            this.mark_clean(side);
+                            this.error = None;
+                            cx.notify();
+                            (editor, path_input)
+                        });
+                        match entities {
+                            Ok((editor, path_input)) => {
+                                editor
+                                    .update(app, |state, cx| state.set_value(contents, window, cx));
+                                path_input.update(app, |state, cx| {
+                                    state.set_value(display_path, window, cx)
+                                });
+                                if let Err(error) = this.update(app, |this, cx| this.recompute(cx))
+                                {
+                                    eprintln!("Could not compare the loaded files: {error}");
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "Could not update the selected file in the editor: {error}"
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("Could not open {display_path}: {error}");
+                        if let Err(error) = this.update(app, |this, cx| {
+                            this.error = Some(message);
+                            cx.notify();
+                        }) {
+                            eprintln!("Could not report the file read error: {error}");
+                        }
+                    }
+                });
+            if let Err(error) = update_result {
+                eprintln!("Could not update the selected file in the editor: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn render_side(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+        let (path_input, editor, side_label, open_id, path_input_id) = match side {
+            Side::Left => (
+                &self.left_path_input,
+                &self.left,
+                "ORIGINAL",
+                "open-left",
+                "path-left",
+            ),
+            Side::Right => (
+                &self.right_path_input,
+                &self.right,
+                "COMPARISON",
+                "open-right",
+                "path-right",
+            ),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .bg(rgb(0x11151c))
+            .child(
+                div()
+                    .h(px(PANE_HEADER_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(0x252c37))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x8e9bad))
+                            .child(side_label),
+                    )
+                    .child(
+                        div()
+                            .id(open_id)
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .bg(rgb(0x283241))
+                            .text_sm()
+                            .text_color(rgb(0xdce5f1))
+                            .hover(|style| style.bg(rgb(0x354357)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_file(side, window.window_handle(), cx);
+                            }))
+                            .child("Open file"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .on_action(cx.listener(move |this, action: &Enter, window, cx| {
+                                if Enter::is_primary(action) {
+                                    this.load_path_from_input(side, window, cx);
+                                }
+                            }))
+                            .child(Input::new(path_input).id(path_input_id).w_full()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .relative()
+                    .child(
+                        Editor::new(editor)
+                            .h_full()
+                            .appearance(false)
+                            .bordered(false),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(relative(0.5))
+                            .h(px(2.))
+                            .bg(rgb(0xff0000)),
+                    ),
+            )
+    }
+
+    fn render_anchor(
+        anchor: &diff::Anchor,
+        index: usize,
+        left_y: f64,
+        right_y: f64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + 'static {
+        let (left_label, right_label) = (
+            format!("L{:>3}", anchor.left_line + 1),
+            format!("R{:>3}", anchor.right_line + 1),
+        );
+        let left_anchor = anchor.clone();
+        let right_anchor = anchor.clone();
+        let top = left_y.min(right_y);
+        let bottom = left_y.max(right_y);
+        let connector_height = (bottom - top).max(2.0);
+        let label_top = (left_y + right_y) / 2.0 - top - 14.0;
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(top as f32))
+            .h(px(connector_height as f32))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(2.))
+                            .h(px(connector_height as f32))
+                            .bg(rgb(0x6da9d6)),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px((left_y - top - 3.0) as f32))
+                    .flex()
+                    .justify_center()
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(0x6da9d6))),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px((right_y - top - 3.0) as f32))
+                    .flex()
+                    .justify_center()
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(0x6da9d6))),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(label_top as f32))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .h(px(28.))
+                            .px_1()
+                            .bg(rgb(0x151b24))
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(rgb(0xb8c5d6))
+                            .child(left_label)
+                            .child(
+                                div()
+                                    .id(format!("anchor-left-{index}"))
+                                    .cursor_pointer()
+                                    .rounded_sm()
+                                    .px_1()
+                                    .text_color(rgb(0x6da9d6))
+                                    .hover(|style| style.bg(rgb(0x283241)))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, window, cx| {
+                                            let action = merge_action(event.modifiers());
+                                            this.apply_anchor_merge(
+                                                Side::Left,
+                                                &left_anchor,
+                                                action,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child("←"),
+                            )
+                            .child(div().text_color(rgb(0x6da9d6)).child("─●─"))
+                            .child(
+                                div()
+                                    .id(format!("anchor-right-{index}"))
+                                    .cursor_pointer()
+                                    .rounded_sm()
+                                    .px_1()
+                                    .text_color(rgb(0x6da9d6))
+                                    .hover(|style| style.bg(rgb(0x283241)))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, window, cx| {
+                                            let action = merge_action(event.modifiers());
+                                            this.apply_anchor_merge(
+                                                Side::Right,
+                                                &right_anchor,
+                                                action,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child("→"),
+                            )
+                            .child(right_label),
+                    ),
+            )
+    }
+}
+
+impl Render for CompareApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let line_height = self
+            .left
+            .read(cx)
+            .line_height()
+            .map(f32::from)
+            .unwrap_or(LINE_HEIGHT as f32) as f64;
+        let left_viewport_height =
+            f64::from(f32::from(self.left.read(cx).input_bounds().size.height));
+        let right_viewport_height =
+            f64::from(f32::from(self.right.read(cx).input_bounds().size.height));
+        let viewport_height = left_viewport_height.max(right_viewport_height);
+        let scroll_beyond_last_line_rows = if viewport_height > 0.0 {
+            (viewport_height / (2.0 * line_height)).ceil() as usize
+        } else {
+            self.scroll_beyond_last_line_rows
+        };
+        if scroll_beyond_last_line_rows != self.scroll_beyond_last_line_rows {
+            self.scroll_beyond_last_line_rows = scroll_beyond_last_line_rows;
+            self.left.update(cx, |state, cx| {
+                state.set_scroll_beyond_last_line(Some(scroll_beyond_last_line_rows), window, cx);
+            });
+            self.right.update(cx, |state, cx| {
+                state.set_scroll_beyond_last_line(Some(scroll_beyond_last_line_rows), window, cx);
+            });
+        }
+
+        let left_count = self.comparison.left_changed.len();
+        let right_count = self.comparison.right_changed.len();
+        let change_count = self.comparison.anchors.len();
+        let left_center_line = self.center_line_number(Side::Left, cx);
+        let right_center_line = self.center_line_number(Side::Right, cx);
+        let (
+            left_to_right_center,
+            right_to_left_center,
+            max_left_center,
+            max_right_center,
+            anchor_positions,
+        ) = {
+            let left_state = self.left.read(cx);
+            let right_state = self.right.read(cx);
+            let left_scroll = left_state.scroll_y_f64();
+            let right_scroll = right_state.scroll_y_f64();
+            let left_max_scroll =
+                (editor_viewport_height(&left_state) - left_state.content_height_f64()).min(0.0);
+            let right_max_scroll =
+                (editor_viewport_height(&right_state) - right_state.content_height_f64()).min(0.0);
+            let left_to_right_center = center_buffer_line_at(
+                &right_state,
+                mapped_scroll_y(
+                    &self.comparison,
+                    Side::Left,
+                    &left_state,
+                    &right_state,
+                    left_scroll,
+                ),
+            );
+            let right_to_left_center = center_buffer_line_at(
+                &left_state,
+                mapped_scroll_y(
+                    &self.comparison,
+                    Side::Right,
+                    &right_state,
+                    &left_state,
+                    right_scroll,
+                ),
+            );
+            let anchor_positions = self
+                .comparison
+                .anchors
+                .iter()
+                .map(|anchor| {
+                    (
+                        anchor.clone(),
+                        buffer_line_center_y(
+                            &left_state,
+                            anchor.left_line,
+                            self.left_anchor_scroll_y,
+                        ),
+                        buffer_line_center_y(
+                            &right_state,
+                            anchor.right_line,
+                            self.right_anchor_scroll_y,
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+
+            (
+                left_to_right_center,
+                right_to_left_center,
+                center_buffer_line_at(&left_state, left_max_scroll),
+                center_buffer_line_at(&right_state, right_max_scroll),
+                anchor_positions,
+            )
+        };
+        let status = if let Some(error) = &self.error {
+            error.clone()
+        } else if change_count == 0 && !self.text(Side::Left, cx).is_empty() {
+            "Files are identical".to_string()
+        } else {
+            format!(
+                "{change_count} difference block(s) · {left_count} removed · {right_count} added"
+            )
+        };
+        let debug_status = format!(
+            "{status} · center L{left_center_line} / R{right_center_line} · max L{max_left_center} / R{max_right_center} · map L>R{left_to_right_center} / R>L{right_to_left_center}"
+        );
+        let mut anchor_elements = Vec::with_capacity(anchor_positions.len());
+        for (index, (anchor, left_y, right_y)) in anchor_positions.iter().enumerate() {
+            anchor_elements.push(Self::render_anchor(anchor, index, *left_y, *right_y, cx));
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x0c1016))
+            .text_color(rgb(0xdce5f1))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.is_held {
+                    return;
+                }
+                let save_modifier = if cfg!(target_os = "macos") {
+                    event.keystroke.modifiers.platform
+                } else {
+                    event.keystroke.modifiers.control
+                };
+                if event.keystroke.key == "s" && save_modifier {
+                    this.save_modified(window.window_handle(), cx);
+                } else {
+                    match event.keystroke.key.as_str() {
+                        "f7" => this.navigate_difference(false, cx),
+                        "f8" => this.navigate_difference(true, cx),
+                        _ => {}
+                    }
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_5()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(0x252c37))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xf0f4fa))
+                                    .child("Merge Tool"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x7f8b9b))
+                                    .child("Side-by-side text comparison"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("new-comparison")
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::FilePlus)
+                                    .tooltip("New comparison"),
+                            )
+                            .child(
+                                Button::new("open-comparison")
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::FolderOpen)
+                                    .tooltip("Open comparison"),
+                            )
+                            .child(
+                                Button::new("save-comparison")
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Save)
+                                    .tooltip("Save comparison"),
+                            )
+                            .child(div().mx_2().h(px(20.)).w(px(1.)).bg(rgb(0x303a48)))
+                            .child(
+                                Button::new("previous-difference")
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::ArrowUp)
+                                    .tooltip("Previous (F7)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate_difference(false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("next-difference")
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::ArrowDown)
+                                    .tooltip("Next (F8)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate_difference(true, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .rounded_full()
+                            .px_3()
+                            .py_1()
+                            .bg(rgb(0x1b2531))
+                            .text_sm()
+                            .text_color(rgb(0xaec0d5))
+                            .child(format!("{change_count} blocks")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(self.render_side(Side::Left, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w(px(150.))
+                            .bg(rgb(0x151b24))
+                            .border_x_1()
+                            .border_color(rgb(0x252c37))
+                            .child(
+                                div()
+                                    .h(px(PANE_HEADER_HEIGHT))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .border_b_1()
+                                    .border_color(rgb(0x252c37))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0x8493a5))
+                                    .child("ANCHOR MAP"),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .overflow_hidden()
+                                    .children(anchor_elements),
+                            ),
+                    )
+                    .child(self.render_side(Side::Right, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_5()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(0x252c37))
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_color(if self.error.is_some() {
+                                rgb(0xff8c82)
+                            } else {
+                                rgb(0x91a0b2)
+                            })
+                            .child(debug_status.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("copy-scroll-debug")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgb(0xdce5f1))
+                            .bg(rgb(0x283241))
+                            .hover(|style| style.bg(rgb(0x354357)))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    debug_status.clone(),
+                                ));
+                            }))
+                            .child("Copy debug"),
+                    ),
+            )
+    }
+}
+
+fn main() {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::theme::Theme::change(
+                gpui_kit::component::theme::ThemeMode::Dark,
+                None,
+                cx,
+            );
+            gpui_kit::component::theme::Theme::update(cx, |theme| {
+                Arc::make_mut(&mut theme.highlight_theme)
+                    .style
+                    .editor_active_line = None;
+            });
+            let mut window_options = WindowOptions::default();
+            window_options.titlebar = Some(TitlebarOptions {
+                title: Some("Merge Tool".into()),
+                ..Default::default()
+            });
+            gpui_kit::open_window(window_options, cx, |window, cx| {
+                cx.new(|cx| CompareApp::new(window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Comparison, MergeAction, Modifiers, Side, merge_action, modified_side,
+        nearest_difference_line, splice_lines,
+    };
+
+    #[test]
+    fn replacing_lines_preserves_surrounding_text_and_crlf_endings() {
+        assert_eq!(
+            splice_lines("before\r\nold\r\nafter\r\n", 1..2, "new\r\n"),
+            "before\r\nnew\r\nafter\r\n"
+        );
+    }
+
+    #[test]
+    fn inserting_before_and_after_keeps_line_boundaries() {
+        assert_eq!(
+            splice_lines("first\nlast", 1..1, "middle"),
+            "first\nmiddle\nlast"
+        );
+        assert_eq!(
+            splice_lines("first\nlast", 2..2, "after"),
+            "first\nlast\nafter"
+        );
+    }
+
+    #[test]
+    fn empty_source_block_removes_the_destination_block() {
+        assert_eq!(
+            splice_lines("before\nremove\nafter\n", 1..2, ""),
+            "before\nafter\n"
+        );
+    }
+
+    #[test]
+    fn merge_modifiers_choose_the_requested_insertion_side() {
+        assert!(matches!(
+            merge_action(Modifiers::shift()),
+            MergeAction::InsertBefore
+        ));
+        let after_modifier = if cfg!(target_os = "windows") {
+            Modifiers::alt()
+        } else {
+            Modifiers::command()
+        };
+        assert!(matches!(
+            merge_action(after_modifier),
+            MergeAction::InsertAfter
+        ));
+    }
+
+    #[test]
+    fn save_selects_the_only_dirty_pane_or_the_most_recent_dirty_pane() {
+        assert_eq!(modified_side(false, false, None), None);
+        assert_eq!(
+            modified_side(true, false, Some(Side::Right)),
+            Some(Side::Left)
+        );
+        assert_eq!(
+            modified_side(false, true, Some(Side::Left)),
+            Some(Side::Right)
+        );
+        assert_eq!(
+            modified_side(true, true, Some(Side::Right)),
+            Some(Side::Right)
+        );
+    }
+
+    #[test]
+    fn difference_navigation_selects_the_nearest_strictly_adjacent_block() {
+        let comparison = Comparison::new(
+            "one\ntwo\nthree\nfour\nfive\n",
+            "one\nchanged-two\nthree\nchanged-four\nfive\n",
+        );
+
+        assert_eq!(
+            nearest_difference_line(&comparison, Side::Left, 2, false),
+            Some(1)
+        );
+        assert_eq!(
+            nearest_difference_line(&comparison, Side::Left, 2, true),
+            Some(3)
+        );
+        assert_eq!(
+            nearest_difference_line(&comparison, Side::Left, 0, false),
+            None
+        );
+    }
+}

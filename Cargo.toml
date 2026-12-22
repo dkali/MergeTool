@@ -1,0 +1,9 @@
+[package]
+name = "merge-tool"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "1.1"
+rfd = { version = "0.18", default-features = false }
+similar = "2.7"
