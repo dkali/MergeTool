@@ -50,13 +50,17 @@ impl Comparison {
     pub fn new(left: &str, right: &str) -> Self {
         let left_lines = line_count(left);
         let right_lines = line_count(right);
+        // Treat platform-specific newline encodings as equivalent content. Keep
+        // the original strings for offsets and word ranges below.
+        let normalized_left = normalize_line_endings(left);
+        let normalized_right = normalize_line_endings(right);
         let mut result = Self {
-            identical: left == right,
+            identical: normalized_left == normalized_right,
             left_to_right: vec![0; left_lines],
             right_to_left: vec![0; right_lines],
             ..Self::default()
         };
-        let diff = TextDiff::from_lines(left, right);
+        let diff = TextDiff::from_lines(&normalized_left, &normalized_right);
         let left_offsets = line_offsets(left);
         let right_offsets = line_offsets(right);
 
@@ -270,6 +274,10 @@ impl Comparison {
             mapped_line(source_line, &self.right_to_left)
         }
     }
+}
+
+fn normalize_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 #[allow(clippy::too_many_arguments)]
