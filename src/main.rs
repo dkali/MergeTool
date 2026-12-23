@@ -27,6 +27,7 @@ use gpui_kit::{
 actions!(anchor_map_menu, [AddAnchorLink, RemoveAnchorLinks]);
 
 const PANE_HEADER_HEIGHT: f32 = 49.0;
+const SHOW_DEBUG_FOOTER: bool = false;
 
 fn line_height(state: &EditorState) -> f64 {
     state
@@ -1535,25 +1536,12 @@ impl CompareApp {
                     ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .relative()
-                    .child(
-                        Editor::new(editor)
-                            .h_full()
-                            .appearance(false)
-                            .bordered(false),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .top(relative(0.5))
-                            .h(px(2.))
-                            .bg(rgb(0xff0000)),
-                    ),
+                div().flex_1().min_h(px(0.)).relative().child(
+                    Editor::new(editor)
+                        .h_full()
+                        .appearance(false)
+                        .bordered(false),
+                ),
             )
     }
 
@@ -1795,7 +1783,7 @@ impl Render for CompareApp {
                 div()
                     .id(format!("comparison-tab-{index}"))
                     .px_4()
-                    .py_2()
+                    .py_1()
                     .rounded_t_md()
                     .bg(if selected {
                         rgb(0x1b2531)
@@ -2168,46 +2156,48 @@ impl Render for CompareApp {
                     )
                     .child(self.render_side(Side::Right, cx)),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_5()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(0x252c37))
-                    .text_sm()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_color(if self.error.is_some() {
-                                rgb(0xff8c82)
-                            } else {
-                                rgb(0x91a0b2)
-                            })
-                            .child(debug_status.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("copy-scroll-debug")
-                            .cursor_pointer()
-                            .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .text_color(rgb(0xdce5f1))
-                            .bg(rgb(0x283241))
-                            .hover(|style| style.bg(rgb(0x354357)))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    debug_status.clone(),
-                                ));
-                            }))
-                            .child("Copy debug"),
-                    ),
-            )
+            .when(SHOW_DEBUG_FOOTER, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_5()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(0x252c37))
+                        .text_sm()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_color(if self.error.is_some() {
+                                    rgb(0xff8c82)
+                                } else {
+                                    rgb(0x91a0b2)
+                                })
+                                .child(debug_status.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("copy-scroll-debug")
+                                .cursor_pointer()
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgb(0xdce5f1))
+                                .bg(rgb(0x283241))
+                                .hover(|style| style.bg(rgb(0x354357)))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        debug_status.clone(),
+                                    ));
+                                }))
+                                .child("Copy debug"),
+                        ),
+                )
+            })
     }
 }
 
