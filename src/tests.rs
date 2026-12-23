@@ -117,3 +117,30 @@ fn difference_navigation_selects_the_nearest_strictly_adjacent_block() {
         None
     );
 }
+
+#[test]
+fn comparison_bundle_round_trips_empty_and_unicode_text() {
+    let encoded = super::bundle::encode("", "left 🐈\nright").unwrap();
+
+    assert_eq!(
+        super::bundle::decode(&encoded).unwrap(),
+        (String::new(), "left 🐈\nright".to_string())
+    );
+}
+
+#[test]
+fn comparison_bundle_compresses_repetitive_text() {
+    let left = "repeated line\n".repeat(1000);
+    let right = "another repeated line\n".repeat(1000);
+    let uncompressed_size = left.len() + right.len();
+
+    let encoded = super::bundle::encode(&left, &right).unwrap();
+
+    assert!(encoded.len() < uncompressed_size);
+    assert_eq!(super::bundle::decode(&encoded).unwrap(), (left, right));
+}
+
+#[test]
+fn comparison_bundle_rejects_invalid_data() {
+    assert!(super::bundle::decode(b"not a bundle").is_err());
+}

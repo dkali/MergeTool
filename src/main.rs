@@ -1,3 +1,4 @@
+mod bundle;
 mod diff;
 
 use std::{
@@ -419,6 +420,7 @@ struct ComparisonTab {
     right_path_input: Entity<InputState>,
     left_path: Option<PathBuf>,
     right_path: Option<PathBuf>,
+    bundle_path: Option<PathBuf>,
     left_dirty: bool,
     right_dirty: bool,
     last_modified_side: Option<Side>,
@@ -443,6 +445,22 @@ struct ComparisonTab {
     last_scrolled_side: Option<Side>,
     pending_left_scroll: bool,
     pending_right_scroll: bool,
+}
+
+fn comparison_tab_is_empty(tab: &ComparisonTab, cx: &App) -> bool {
+    tab.left.read(cx).value().is_empty()
+        && tab.right.read(cx).value().is_empty()
+        && tab.left_path_input.read(cx).value().is_empty()
+        && tab.right_path_input.read(cx).value().is_empty()
+        && tab.left_path.is_none()
+        && tab.right_path.is_none()
+        && tab.bundle_path.is_none()
+        && !tab.left_dirty
+        && !tab.right_dirty
+        && tab.alignment_overrides.is_empty()
+        && tab.anchor_line_inputs.is_empty()
+        && tab.context_anchor_lines.is_none()
+        && tab.drag_preview.is_none()
 }
 
 struct CompareApp {
@@ -549,6 +567,7 @@ impl CompareApp {
             right_path_input,
             left_path: None,
             right_path: None,
+            bundle_path: None,
             left_dirty: false,
             right_dirty: false,
             last_modified_side: None,
@@ -789,6 +808,10 @@ impl CompareApp {
             Side::Right => self.right_path.clone(),
         };
         let Some(path) = path else {
+            if let Some(bundle_path) = self.bundle_path.clone() {
+                self.save_comparison_to_path(tab_id, bundle_path, window_handle, cx);
+                return;
+            }
             self.error = Some("Cannot save: no file is loaded for the modified pane".to_string());
             cx.notify();
             return;
@@ -833,6 +856,254 @@ impl CompareApp {
             });
             if let Err(error) = update_result {
                 eprintln!("Could not update the save result: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn save_comparison(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id();
+        if let Some(path) = self.bundle_path.clone() {
+            self.save_comparison_to_path(tab_id, path, window_handle, cx);
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("Merge Tool Comparison", &["mtcmp"])
+                .set_file_name("comparison.mtcmp")
+                .save_file()
+                .await
+            else {
+                return;
+            };
+            let mut path = file.path().to_path_buf();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("mtcmp") {
+                path.set_extension("mtcmp");
+            }
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.save_comparison_to_path(tab_id, path, window_handle, cx);
+            }) {
+                eprintln!("Could not start saving the comparison bundle: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn save_comparison_to_path(
+        &mut self,
+        tab_id: usize,
+        path: PathBuf,
+        window_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let left = tab.left.read(cx).value().to_string();
+        let right = tab.right.read(cx).value().to_string();
+        let saved_left = left.clone();
+        let saved_right = right.clone();
+
+        cx.spawn(async move |this, cx| {
+            let write_path = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = bundle::encode(&left, &right)?;
+                    fs::write(write_path, bytes)
+                })
+                .await;
+            let failure = result
+                .as_ref()
+                .err()
+                .map(|error| format!("Could not save {}: {error}", path.display()));
+            let update_failure = failure.clone();
+            let update_result = cx.update_window(window_handle, move |_, _, app| match result {
+                Ok(()) => {
+                    if let Err(error) = this.update(app, |this, cx| {
+                        if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                            tab.bundle_path = Some(path);
+                            tab.error = None;
+                            if tab.left_path.is_none() && tab.left.read(cx).value() == saved_left {
+                                mark_tab_clean(tab, Side::Left);
+                            }
+                            if tab.right_path.is_none() && tab.right.read(cx).value() == saved_right
+                            {
+                                mark_tab_clean(tab, Side::Right);
+                            }
+                        }
+                        cx.notify();
+                    }) {
+                        eprintln!("Could not update comparison save status: {error}");
+                    }
+                }
+                Err(_) => {
+                    if let Some(message) = update_failure.as_ref()
+                        && let Err(error) = this.update(app, |this, cx| {
+                            if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                                tab.error = Some(message.clone());
+                            }
+                            cx.notify();
+                        })
+                    {
+                        eprintln!("Could not report the bundle save error: {error}");
+                    }
+                }
+            });
+            if let Err(error) = update_result {
+                eprintln!("Could not update the comparison save result: {error}");
+            }
+            if let Some(message) = failure {
+                eprintln!("{message}");
+                rfd::AsyncMessageDialog::new()
+                    .set_title("Could not save comparison")
+                    .set_description(message)
+                    .set_level(rfd::MessageLevel::Error)
+                    .show()
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn open_comparison(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id();
+        cx.spawn(async move |this, cx| {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("Merge Tool Comparison", &["mtcmp"])
+                .pick_file()
+                .await
+            else {
+                return;
+            };
+            let path = file.path().to_path_buf();
+            let read_path = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = fs::read(read_path)?;
+                    bundle::decode(&bytes)
+                })
+                .await;
+            let failure = result
+                .as_ref()
+                .err()
+                .map(|error| format!("Could not open {}: {error}", path.display()));
+            let update_failure = failure.clone();
+            let update_result =
+                cx.update_window(window_handle, move |_, window, app| match result {
+                    Ok((left_contents, right_contents)) => {
+                        let target_tab_id = this.update(app, |this, cx| {
+                            let use_current_tab = this
+                                .tabs
+                                .iter()
+                                .find(|tab| tab.id == tab_id)
+                                .is_some_and(|tab| comparison_tab_is_empty(tab, cx));
+                            if use_current_tab {
+                                tab_id
+                            } else {
+                                this.new_comparison(window, cx);
+                                this.active_tab_id()
+                            }
+                        });
+                        match target_tab_id {
+                            Ok(target_tab_id) => {
+                                let entities = this.update(app, |this, cx| {
+                                    let Some(tab) = this
+                                        .tabs
+                                        .iter_mut()
+                                        .find(|tab| tab.id == target_tab_id)
+                                    else {
+                                        return None;
+                                    };
+                                    tab.left_path = None;
+                                    tab.right_path = None;
+                                    tab.bundle_path = Some(path);
+                                    tab.left_dirty = false;
+                                    tab.right_dirty = false;
+                                    tab.last_modified_side = None;
+                                    tab.alignment_overrides.clear();
+                                    tab.anchor_line_inputs.clear();
+                                    tab.context_anchor_lines = None;
+                                    tab.drag_preview = None;
+                                    tab.left_anchor_scroll_y = 0.0;
+                                    tab.right_anchor_scroll_y = 0.0;
+                                    tab.last_left_scroll = 0.0;
+                                    tab.last_right_scroll = 0.0;
+                                    tab.pending_left_scroll = false;
+                                    tab.pending_right_scroll = false;
+                                    tab.error = None;
+                                    cx.notify();
+                                    Some((
+                                        tab.left.clone(),
+                                        tab.right.clone(),
+                                        tab.left_path_input.clone(),
+                                        tab.right_path_input.clone(),
+                                    ))
+                                });
+                                match entities {
+                                    Ok(Some((left, right, left_path, right_path))) => {
+                                        left.update(app, |state, cx| {
+                                            state.set_value(left_contents, window, cx);
+                                            state.set_scroll_y_f64(0.0, cx);
+                                        });
+                                        right.update(app, |state, cx| {
+                                            state.set_value(right_contents, window, cx);
+                                            state.set_scroll_y_f64(0.0, cx);
+                                        });
+                                        left_path.update(app, |state, cx| {
+                                            state.set_value(String::new(), window, cx)
+                                        });
+                                        right_path.update(app, |state, cx| {
+                                            state.set_value(String::new(), window, cx)
+                                        });
+                                        if let Err(error) = this.update(app, |this, cx| {
+                                            if this.active_tab_id() == target_tab_id {
+                                                this.recompute(cx);
+                                            }
+                                        }) {
+                                            eprintln!("Could not compare the loaded bundle: {error}");
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        eprintln!(
+                                            "Could not update the comparison from the bundle: {error}"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("Could not select a tab for the bundle: {error}");
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(message) = update_failure.as_ref()
+                            && let Err(error) = this.update(app, |this, cx| {
+                                if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                                {
+                                    tab.error = Some(message.clone());
+                                }
+                                cx.notify();
+                            })
+                        {
+                            eprintln!("Could not report the bundle open error: {error}");
+                        }
+                    }
+                });
+            if let Err(error) = update_result {
+                eprintln!("Could not update the comparison after opening a bundle: {error}");
+            }
+            if let Some(message) = failure {
+                eprintln!("{message}");
+                rfd::AsyncMessageDialog::new()
+                    .set_title("Could not open comparison")
+                    .set_description(message)
+                    .set_level(rfd::MessageLevel::Error)
+                    .show()
+                    .await;
             }
         })
         .detach();
@@ -1403,6 +1674,7 @@ impl CompareApp {
                             else {
                                 return None;
                             };
+                            tab.bundle_path = None;
                             let (editor, path_input) = match side {
                                 Side::Left => {
                                     tab.left_path = Some(path.clone());
@@ -2043,14 +2315,20 @@ impl Render for CompareApp {
                                     .ghost()
                                     .compact()
                                     .icon(IconName::FolderOpen)
-                                    .tooltip("Open comparison"),
+                                    .tooltip("Open comparison")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_comparison(window.window_handle(), cx);
+                                    })),
                             )
                             .child(
                                 Button::new("save-comparison")
                                     .ghost()
                                     .compact()
                                     .icon(IconName::Save)
-                                    .tooltip("Save comparison"),
+                                    .tooltip("Save comparison")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_comparison(window.window_handle(), cx);
+                                    })),
                             )
                             .child(div().mx_2().h(px(20.)).w(px(1.)).bg(rgb(0x303a48)))
                             .child(
