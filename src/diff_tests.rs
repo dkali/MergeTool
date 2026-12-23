@@ -122,6 +122,38 @@ fn highlights_replaced_lines_on_both_sides() {
 }
 
 #[test]
+fn highlights_only_the_added_word_within_a_replaced_line() {
+    let comparison = Comparison::new("there is a word here\n", "there is a new word here\n");
+
+    assert!(comparison.left_word_changes.is_empty());
+    assert_eq!(comparison.right_word_changes, vec![11..14]);
+}
+
+#[test]
+fn highlights_only_the_deleted_word_within_a_replaced_line() {
+    let comparison = Comparison::new("there is a new word here\n", "there is a word here\n");
+
+    assert_eq!(comparison.left_word_changes, vec![11..14]);
+    assert!(comparison.right_word_changes.is_empty());
+}
+
+#[test]
+fn highlights_replaced_words_on_both_sides() {
+    let comparison = Comparison::new("keep the old value\n", "keep the new value\n");
+
+    assert_eq!(comparison.left_word_changes, vec![9..12]);
+    assert_eq!(comparison.right_word_changes, vec![9..12]);
+}
+
+#[test]
+fn word_highlight_ranges_use_utf8_byte_offsets() {
+    let comparison = Comparison::new("keep 猫\n", "keep 犬\n");
+
+    assert_eq!(comparison.left_word_changes, vec![5..8]);
+    assert_eq!(comparison.right_word_changes, vec![5..8]);
+}
+
+#[test]
 fn manual_anchor_alignment_maps_lines_below_the_moved_endpoint() {
     let left = (0..50)
         .map(|line| format!("line {line}"))

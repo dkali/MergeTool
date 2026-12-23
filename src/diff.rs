@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use similar::{DiffTag, TextDiff};
+use similar::{ChangeTag, DiffTag, TextDiff};
 
 pub const LINE_HEIGHT: f64 = 20.0;
 
@@ -37,6 +37,8 @@ pub struct Comparison {
     identical: bool,
     pub left_changed: Vec<usize>,
     pub right_changed: Vec<usize>,
+    pub left_word_changes: Vec<Range<usize>>,
+    pub right_word_changes: Vec<Range<usize>>,
     pub anchors: Vec<Anchor>,
     pub left_anchor_rows: Vec<usize>,
     pub right_anchor_rows: Vec<usize>,
@@ -55,6 +57,8 @@ impl Comparison {
             ..Self::default()
         };
         let diff = TextDiff::from_lines(left, right);
+        let left_offsets = line_offsets(left);
+        let right_offsets = line_offsets(right);
 
         for op in diff.ops() {
             let old = op.old_range();
@@ -101,8 +105,24 @@ impl Comparison {
                     result.right_changed.extend(new.clone());
                     let common = old.len().min(new.len());
                     for offset in 0..common {
-                        result.left_to_right[old.start + offset] = new.start + offset;
-                        result.right_to_left[new.start + offset] = old.start + offset;
+                        let left_line = old.start + offset;
+                        let right_line = new.start + offset;
+                        result.left_to_right[left_line] = right_line;
+                        result.right_to_left[right_line] = left_line;
+                        let left_start = line_offset(&left_offsets, left_line, left.len());
+                        let left_end = line_offset(&left_offsets, left_line + 1, left.len());
+                        let right_start = line_offset(&right_offsets, right_line, right.len());
+                        let right_end = line_offset(&right_offsets, right_line + 1, right.len());
+                        let left_line_text = trim_line_ending(&left[left_start..left_end]);
+                        let right_line_text = trim_line_ending(&right[right_start..right_end]);
+                        let (left_changes, right_changes) = word_change_ranges(
+                            left_line_text,
+                            right_line_text,
+                            left_start,
+                            right_start,
+                        );
+                        result.left_word_changes.extend(left_changes);
+                        result.right_word_changes.extend(right_changes);
                     }
                     let last_left = old.start + common.saturating_sub(1);
                     let last_right = new.start + common.saturating_sub(1);
@@ -283,6 +303,18 @@ fn append_segment(
             .map(|line| line + right_range.start)
             .filter(|line| *line < right_range.end),
     );
+    result.left_word_changes.extend(
+        local
+            .left_word_changes
+            .into_iter()
+            .map(|range| (range.start + left_start)..(range.end + left_start)),
+    );
+    result.right_word_changes.extend(
+        local
+            .right_word_changes
+            .into_iter()
+            .map(|range| (range.start + right_start)..(range.end + right_start)),
+    );
     result
         .anchors
         .extend(local.anchors.into_iter().map(|anchor| Anchor {
@@ -339,6 +371,70 @@ fn line_offset(offsets: &[usize], line: usize, text_len: usize) -> usize {
 
 fn line_count(text: &str) -> usize {
     text.lines().count().max(1)
+}
+
+fn trim_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .or_else(|| line.strip_suffix('\r'))
+        .unwrap_or(line)
+}
+
+fn word_change_ranges(
+    left: &str,
+    right: &str,
+    left_start: usize,
+    right_start: usize,
+) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let mut left_ranges = Vec::new();
+    let mut right_ranges = Vec::new();
+    let mut left_offset = 0;
+    let mut right_offset = 0;
+
+    let diff = TextDiff::from_words(left, right);
+    for op in diff.ops() {
+        for change in diff.iter_changes(op) {
+            let value = change.value();
+            match change.tag() {
+                ChangeTag::Equal => {
+                    left_offset += value.len();
+                    right_offset += value.len();
+                }
+                ChangeTag::Delete => {
+                    push_trimmed_change_range(&mut left_ranges, left_start + left_offset, value);
+                    left_offset += value.len();
+                }
+                ChangeTag::Insert => {
+                    push_trimmed_change_range(&mut right_ranges, right_start + right_offset, value);
+                    right_offset += value.len();
+                }
+            }
+        }
+    }
+
+    (left_ranges, right_ranges)
+}
+
+fn push_trimmed_change_range(ranges: &mut Vec<Range<usize>>, start: usize, value: &str) {
+    if value.trim().is_empty() {
+        return;
+    }
+    let leading_whitespace = value.len() - value.trim_start().len();
+    let end = value.trim_end().len();
+    push_change_range(ranges, (start + leading_whitespace)..(start + end));
+}
+
+fn push_change_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
+    if range.is_empty() {
+        return;
+    }
+    if let Some(previous) = ranges.last_mut()
+        && previous.end == range.start
+    {
+        previous.end = range.end;
+    } else {
+        ranges.push(range);
+    }
 }
 
 fn fill_unmapped(mapping: &mut [usize]) {

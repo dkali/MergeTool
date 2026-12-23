@@ -16,6 +16,7 @@ use std::{
 use diff::{AlignmentOverride, Comparison, LINE_HEIGHT, truncate_alignments_at};
 use gpui_kit::{
     assets::IconName,
+    base::input::{TextDecoration, TextDecorationCollection},
     component::button::{Button, ButtonVariants},
     component::input::{
         Editor, EditorState, Enter, Input, InputEvent, InputState, LineDecoration,
@@ -463,6 +464,7 @@ struct ComparisonTab {
     left_path: Option<PathBuf>,
     right_path: Option<PathBuf>,
     bundle_path: Option<PathBuf>,
+    name: Option<String>,
     left_dirty: bool,
     right_dirty: bool,
     last_modified_side: Option<Side>,
@@ -472,6 +474,8 @@ struct ComparisonTab {
     right_anchor_rows: Rc<RefCell<Vec<usize>>>,
     left_decorations: LineDecorationCollection,
     right_decorations: LineDecorationCollection,
+    left_word_decorations: TextDecorationCollection,
+    right_word_decorations: TextDecorationCollection,
     comparison: Comparison,
     comparison_revision: u64,
     alignment_overrides: Vec<AlignmentOverride>,
@@ -503,6 +507,13 @@ fn comparison_tab_is_empty(tab: &ComparisonTab, cx: &App) -> bool {
         && tab.anchor_line_inputs.is_empty()
         && tab.context_anchor_lines.is_none()
         && tab.drag_preview.is_none()
+}
+
+fn bundle_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Comparison".to_string())
 }
 
 struct CompareApp {
@@ -618,6 +629,12 @@ impl CompareApp {
                 cx,
             )
         });
+        let left_word_decorations = left.update(cx, |state, cx| {
+            state.create_decorations_collection(Vec::new(), cx)
+        });
+        let right_word_decorations = right.update(cx, |state, cx| {
+            state.create_decorations_collection(Vec::new(), cx)
+        });
 
         ComparisonTab {
             id,
@@ -628,6 +645,7 @@ impl CompareApp {
             left_path: None,
             right_path: None,
             bundle_path: None,
+            name: None,
             left_dirty: false,
             right_dirty: false,
             last_modified_side: None,
@@ -637,6 +655,8 @@ impl CompareApp {
             right_anchor_rows,
             left_decorations,
             right_decorations,
+            left_word_decorations,
+            right_word_decorations,
             comparison: Comparison::default(),
             comparison_revision: 0,
             alignment_overrides: Vec::new(),
@@ -662,12 +682,14 @@ impl CompareApp {
         let left_events = cx.subscribe(&left, move |this, _, event, cx| {
             if this.active_tab_id() == tab_id && matches!(event, InputEvent::Change) {
                 this.mark_dirty(Side::Left);
+                cx.notify();
                 this.recompute(cx);
             }
         });
         let right_events = cx.subscribe(&right, move |this, _, event, cx| {
             if this.active_tab_id() == tab_id && matches!(event, InputEvent::Change) {
                 this.mark_dirty(Side::Right);
+                cx.notify();
                 this.recompute(cx);
             }
         });
@@ -964,6 +986,7 @@ impl CompareApp {
         let right = tab.right.read(cx).value().to_string();
         let saved_left = left.clone();
         let saved_right = right.clone();
+        let title = bundle_name(&path);
 
         cx.spawn(async move |this, cx| {
             let write_path = path.clone();
@@ -984,6 +1007,7 @@ impl CompareApp {
                     if let Err(error) = this.update(app, |this, cx| {
                         if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                             tab.bundle_path = Some(path);
+                            tab.name = Some(title);
                             tab.error = None;
                             if tab.left_path.is_none() && tab.left.read(cx).value() == saved_left {
                                 mark_tab_clean(tab, Side::Left);
@@ -1038,6 +1062,7 @@ impl CompareApp {
                 return;
             };
             let path = file.path().to_path_buf();
+            let title = bundle_name(&path);
             let read_path = path.clone();
             let result = cx
                 .background_executor()
@@ -1054,88 +1079,81 @@ impl CompareApp {
             let update_result =
                 cx.update_window(window_handle, move |_, window, app| match result {
                     Ok((left_contents, right_contents)) => {
-                        let target_tab_id = this.update(app, |this, cx| {
+                        let loaded = this.update(app, |this, cx| {
                             let use_current_tab = this
                                 .tabs
                                 .iter()
                                 .find(|tab| tab.id == tab_id)
                                 .is_some_and(|tab| comparison_tab_is_empty(tab, cx));
-                            if use_current_tab {
+                            let target_tab_id = if use_current_tab {
                                 tab_id
                             } else {
                                 this.new_comparison(window, cx);
                                 this.active_tab_id()
-                            }
+                            };
+                            let Some(tab) =
+                                this.tabs.iter_mut().find(|tab| tab.id == target_tab_id)
+                            else {
+                                return None;
+                            };
+                            tab.left_path = None;
+                            tab.right_path = None;
+                            tab.bundle_path = Some(path);
+                            tab.name = Some(title);
+                            tab.left_dirty = false;
+                            tab.right_dirty = false;
+                            tab.last_modified_side = None;
+                            tab.alignment_overrides.clear();
+                            tab.anchor_line_inputs.clear();
+                            tab.context_anchor_lines = None;
+                            tab.drag_preview = None;
+                            tab.left_anchor_scroll_y = 0.0;
+                            tab.right_anchor_scroll_y = 0.0;
+                            tab.last_left_scroll = 0.0;
+                            tab.last_right_scroll = 0.0;
+                            tab.pending_left_scroll = false;
+                            tab.pending_right_scroll = false;
+                            tab.error = None;
+                            cx.notify();
+                            Some((
+                                target_tab_id,
+                                tab.left.clone(),
+                                tab.right.clone(),
+                                tab.left_path_input.clone(),
+                                tab.right_path_input.clone(),
+                            ))
                         });
-                        match target_tab_id {
-                            Ok(target_tab_id) => {
-                                let entities = this.update(app, |this, cx| {
-                                    let Some(tab) = this
-                                        .tabs
-                                        .iter_mut()
-                                        .find(|tab| tab.id == target_tab_id)
-                                    else {
-                                        return None;
-                                    };
-                                    tab.left_path = None;
-                                    tab.right_path = None;
-                                    tab.bundle_path = Some(path);
-                                    tab.left_dirty = false;
-                                    tab.right_dirty = false;
-                                    tab.last_modified_side = None;
-                                    tab.alignment_overrides.clear();
-                                    tab.anchor_line_inputs.clear();
-                                    tab.context_anchor_lines = None;
-                                    tab.drag_preview = None;
-                                    tab.left_anchor_scroll_y = 0.0;
-                                    tab.right_anchor_scroll_y = 0.0;
-                                    tab.last_left_scroll = 0.0;
-                                    tab.last_right_scroll = 0.0;
-                                    tab.pending_left_scroll = false;
-                                    tab.pending_right_scroll = false;
-                                    tab.error = None;
-                                    cx.notify();
-                                    Some((
-                                        tab.left.clone(),
-                                        tab.right.clone(),
-                                        tab.left_path_input.clone(),
-                                        tab.right_path_input.clone(),
-                                    ))
+                        match loaded {
+                            Ok(Some((target_tab_id, left, right, left_path, right_path))) => {
+                                left.update(app, |state, cx| {
+                                    state.set_value(left_contents, window, cx);
+                                    state.set_scroll_y_f64(0.0, cx);
                                 });
-                                match entities {
-                                    Ok(Some((left, right, left_path, right_path))) => {
-                                        left.update(app, |state, cx| {
-                                            state.set_value(left_contents, window, cx);
-                                            state.set_scroll_y_f64(0.0, cx);
-                                        });
-                                        right.update(app, |state, cx| {
-                                            state.set_value(right_contents, window, cx);
-                                            state.set_scroll_y_f64(0.0, cx);
-                                        });
-                                        left_path.update(app, |state, cx| {
-                                            state.set_value(String::new(), window, cx)
-                                        });
-                                        right_path.update(app, |state, cx| {
-                                            state.set_value(String::new(), window, cx)
-                                        });
-                                        if let Err(error) = this.update(app, |this, cx| {
-                                            if this.active_tab_id() == target_tab_id {
-                                                this.recompute(cx);
-                                            }
-                                        }) {
-                                            eprintln!("Could not compare the loaded bundle: {error}");
-                                        }
+                                right.update(app, |state, cx| {
+                                    state.set_value(right_contents, window, cx);
+                                    state.set_scroll_y_f64(0.0, cx);
+                                });
+                                left_path.update(app, |state, cx| {
+                                    state.set_value(String::new(), window, cx)
+                                });
+                                right_path.update(app, |state, cx| {
+                                    state.set_value(String::new(), window, cx)
+                                });
+                                if let Err(error) = this.update(app, |this, cx| {
+                                    if this.active_tab_id() == target_tab_id {
+                                        this.recompute(cx);
                                     }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        eprintln!(
-                                            "Could not update the comparison from the bundle: {error}"
-                                        );
-                                    }
+                                }) {
+                                    eprintln!("Could not compare the loaded bundle: {error}");
                                 }
                             }
+                            Ok(None) => {
+                                eprintln!("Could not find a comparison tab for the bundle");
+                            }
                             Err(error) => {
-                                eprintln!("Could not select a tab for the bundle: {error}");
+                                eprintln!(
+                                    "Could not update the comparison from the bundle: {error}"
+                                );
                             }
                         }
                     }
@@ -1244,6 +1262,7 @@ impl CompareApp {
         });
         self.mark_dirty(destination_side);
         self.error = None;
+        cx.notify();
         self.recompute(cx);
     }
 
@@ -1568,6 +1587,40 @@ impl CompareApp {
             }),
             cx,
         );
+        self.left_word_decorations.set(
+            self.comparison
+                .left_word_changes
+                .iter()
+                .cloned()
+                .map(|range| {
+                    TextDecoration::new(
+                        range,
+                        HighlightStyle {
+                            background_color: Some(hsla(0.01, 0.88, 0.62, 0.56)),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            cx,
+        );
+        self.right_word_decorations.set(
+            self.comparison
+                .right_word_changes
+                .iter()
+                .cloned()
+                .map(|range| {
+                    TextDecoration::new(
+                        range,
+                        HighlightStyle {
+                            background_color: Some(hsla(0.37, 0.82, 0.58, 0.56)),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            cx,
+        );
         self.resync_after_comparison(cx);
         cx.notify();
     }
@@ -1735,6 +1788,7 @@ impl CompareApp {
                                 return None;
                             };
                             tab.bundle_path = None;
+                            tab.name = None;
                             let (editor, path_input) = match side {
                                 Side::Left => {
                                     tab.left_path = Some(path.clone());
@@ -1799,6 +1853,10 @@ impl CompareApp {
     }
 
     fn render_side(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+        let file_dirty = match side {
+            Side::Left => self.left_path.is_some() && self.left_dirty,
+            Side::Right => self.right_path.is_some() && self.right_dirty,
+        };
         let (path_input, editor, side_label, open_id, path_input_id) = match side {
             Side::Left => (
                 &self.left_path_input,
@@ -1865,7 +1923,16 @@ impl CompareApp {
                                 }
                             }))
                             .child(Input::new(path_input).id(path_input_id).w_full()),
-                    ),
+                    )
+                    .when(file_dirty, |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xffc66d))
+                                .child("*"),
+                        )
+                    }),
             )
             .child(
                 div().flex_1().min_h(px(0.)).relative().child(
@@ -2112,6 +2179,16 @@ impl Render for CompareApp {
             .map(|index| {
                 let selected = active_tab == index;
                 let tab_id = self.tabs[index].id;
+                let tab_dirty = self.tabs[index].left_dirty || self.tabs[index].right_dirty;
+                let tab_name = self.tabs[index]
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("Comparison {}", index + 1));
+                let tab_name = if tab_dirty {
+                    format!("{tab_name} *")
+                } else {
+                    tab_name
+                };
                 div()
                     .id(format!("comparison-tab-{index}"))
                     .px_4()
@@ -2140,7 +2217,7 @@ impl Render for CompareApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.activate_tab(index, cx);
                                     }))
-                                    .child(format!("Comparison {}", index + 1)),
+                                    .child(tab_name),
                             )
                             .child(
                                 Button::new(format!("close-comparison-{tab_id}"))

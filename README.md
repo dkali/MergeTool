@@ -16,13 +16,16 @@ comparison. Use **Save comparison** to save both panes in a compact, compressed
 `.mtcmp` bundle, and **Open comparison** to load that bundle. Bundles contain
 the pane text, not the original file paths. Opening a bundle reuses the current
 tab only when it is completely empty; otherwise, it opens in a new tab.
+The bundle filename is shown as the tab title.
 
 Use **Open file** on either side, or paste a file path into that pane's path
 field and press Enter. You can also click an editor and paste/type text. Changed
 lines are highlighted on both sides; the center anchor map connects the
-corresponding line positions. Scrolling either editor keeps the line at the
-viewport's center aligned with its mapped counterpart in the opposite editor,
-using the actual buffer line under the guide even when preceding lines wrap.
+corresponding line positions. Added and removed words within paired changed
+lines receive a brighter highlight than the full-line background. Scrolling
+either editor keeps the line at the viewport's center aligned with its mapped
+counterpart in the opposite editor, using the actual buffer line under the
+guide even when preceding lines wrap.
 When one row is replaced by a longer block, scrolling from the shorter side
 jumps to the next matching row after that block.
 Active-line shading is disabled so diff backgrounds remain visible while
@@ -47,7 +50,9 @@ center the previous difference, or **F8** to center the next difference.
 Press **Command-S** on macOS or **Ctrl-S** on Windows to save the most recently
 modified loaded file. If both panes have unsaved edits, repeat the shortcut to
 save the other pane. Use **Save comparison** for pasted text or to create/update
-a portable bundle containing both panes.
+a portable bundle containing both panes. An asterisk after a tab name indicates
+that one or both panes have unsaved text changes. A loaded file with unsaved
+edits also shows an asterisk beside its pane's path field.
 
 The app compares UTF-8 text by line. Changes are written only when you use a
 save action.
