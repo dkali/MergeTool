@@ -51,3 +51,21 @@ a portable bundle containing both panes.
 
 The app compares UTF-8 text by line. Changes are written only when you use a
 save action.
+
+## Git external diff
+
+The executable accepts two file paths for `git difftool`, or Git's standard
+seven-argument external-diff invocation. The old and new file contents open in
+the left and right panes. For `git difftool`, configure a custom command:
+
+```gitconfig
+[diff]
+    tool = merge-tool
+    guitool = merge-tool
+[difftool "merge-tool"]
+    cmd = "\"/absolute/path/to/merge-tool\" \"$LOCAL\" \"$REMOTE\""
+    prompt = false
+```
+
+For `git diff --ext-diff`, set `diff.external` to the executable path; Git
+passes the seven-argument external-diff protocol automatically.

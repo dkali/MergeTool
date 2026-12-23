@@ -1,7 +1,9 @@
+use std::ffi::OsString;
+
 use super::{
     AnchorDrag, Comparison, MergeAction, Modifiers, Side, anchor_with_preview, merge_action,
     merge_indicator, modified_side, nearest_difference_line, parse_anchor_line_number,
-    splice_lines,
+    parse_external_diff_args, splice_lines,
 };
 
 #[test]
@@ -143,4 +145,33 @@ fn comparison_bundle_compresses_repetitive_text() {
 #[test]
 fn comparison_bundle_rejects_invalid_data() {
     assert!(super::bundle::decode(b"not a bundle").is_err());
+}
+
+#[test]
+fn external_diff_arguments_accept_two_paths_and_git_protocol() {
+    let direct = [OsString::from("before.txt"), OsString::from("after.txt")];
+    assert_eq!(
+        parse_external_diff_args(&direct).unwrap(),
+        Some(("before.txt".into(), "after.txt".into(),))
+    );
+
+    let git = [
+        OsString::from("file.txt"),
+        OsString::from("/tmp/old"),
+        OsString::from("old-oid"),
+        OsString::from("100644"),
+        OsString::from("/tmp/new"),
+        OsString::from("new-oid"),
+        OsString::from("100644"),
+    ];
+    assert_eq!(
+        parse_external_diff_args(&git).unwrap(),
+        Some(("/tmp/old".into(), "/tmp/new".into()))
+    );
+}
+
+#[test]
+fn external_diff_arguments_reject_unrecognized_shapes() {
+    assert!(parse_external_diff_args(&[OsString::from("single.txt")]).is_err());
+    assert_eq!(parse_external_diff_args(&[]).unwrap(), None);
 }

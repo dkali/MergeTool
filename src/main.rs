@@ -4,9 +4,10 @@ mod diff;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    ffi::OsString,
     fs,
     ops::{Deref, DerefMut, Range},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -212,6 +213,47 @@ fn modified_side(
         (false, true) => Some(Side::Right),
         (true, true) => Some(last_modified_side.unwrap_or(Side::Left)),
     }
+}
+
+#[derive(Clone)]
+struct GitDiffStartup {
+    left_path: PathBuf,
+    right_path: PathBuf,
+    left_text: String,
+    right_text: String,
+}
+
+fn parse_external_diff_args(args: &[OsString]) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    match args {
+        [] => Ok(None),
+        [left, right] => Ok(Some((PathBuf::from(left), PathBuf::from(right)))),
+        [_, left, _, _, right, _, _] => Ok(Some((PathBuf::from(left), PathBuf::from(right)))),
+        _ => Err(format!(
+            "expected two file paths or Git's seven-argument external-diff format, got {} arguments",
+            args.len()
+        )),
+    }
+}
+
+fn read_external_diff_file(path: &Path) -> std::io::Result<String> {
+    if path == Path::new("/dev/null") || path == Path::new("NUL") {
+        return Ok(String::new());
+    }
+    fs::read_to_string(path)
+}
+
+fn load_external_diff(paths: (PathBuf, PathBuf)) -> Result<GitDiffStartup, String> {
+    let (left_path, right_path) = paths;
+    let left_text = read_external_diff_file(&left_path)
+        .map_err(|error| format!("Could not read {}: {error}", left_path.display()))?;
+    let right_text = read_external_diff_file(&right_path)
+        .map_err(|error| format!("Could not read {}: {error}", right_path.display()))?;
+    Ok(GitDiffStartup {
+        left_path,
+        right_path,
+        left_text,
+        right_text,
+    })
 }
 
 fn parse_anchor_line_number(value: &str, line_count: usize) -> Option<usize> {
@@ -487,11 +529,29 @@ impl DerefMut for CompareApp {
 }
 
 impl CompareApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        external_diff: Option<GitDiffStartup>,
+    ) -> Self {
         let scroll_beyond_last_line_rows = (f64::from(f32::from(window.bounds().size.height))
             / (2.0 * LINE_HEIGHT))
             .ceil() as usize;
         let tab = Self::new_tab(0, window, cx, scroll_beyond_last_line_rows);
+        if let Some(external_diff) = external_diff {
+            tab.left.update(cx, |state, cx| {
+                state.set_value(external_diff.left_text, window, cx)
+            });
+            tab.right.update(cx, |state, cx| {
+                state.set_value(external_diff.right_text, window, cx)
+            });
+            tab.left_path_input.update(cx, |state, cx| {
+                state.set_value(external_diff.left_path.display().to_string(), window, cx)
+            });
+            tab.right_path_input.update(cx, |state, cx| {
+                state.set_value(external_diff.right_path.display().to_string(), window, cx)
+            });
+        }
         let mut app = Self {
             tabs: vec![tab],
             active_tab: 0,
@@ -2234,6 +2294,13 @@ impl Render for CompareApp {
                 if event.is_held {
                     return;
                 }
+                if cfg!(target_os = "macos")
+                    && event.keystroke.key == "q"
+                    && event.keystroke.modifiers.platform
+                {
+                    cx.quit();
+                    return;
+                }
                 let save_modifier = if cfg!(target_os = "macos") {
                     event.keystroke.modifiers.platform
                 } else {
@@ -2480,9 +2547,25 @@ impl Render for CompareApp {
 }
 
 fn main() {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let external_diff_paths = match parse_external_diff_args(&args) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("Merge Tool: {error}");
+            std::process::exit(2);
+        }
+    };
+    let external_diff = match external_diff_paths.map(load_external_diff).transpose() {
+        Ok(external_diff) => external_diff,
+        Err(error) => {
+            eprintln!("Merge Tool: {error}");
+            std::process::exit(1);
+        }
+    };
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             gpui_kit::component::theme::Theme::change(
                 gpui_kit::component::theme::ThemeMode::Dark,
@@ -2499,8 +2582,8 @@ fn main() {
                 title: Some("Merge Tool".into()),
                 ..Default::default()
             });
-            gpui_kit::open_window(window_options, cx, |window, cx| {
-                cx.new(|cx| CompareApp::new(window, cx))
+            gpui_kit::open_window(window_options, cx, move |window, cx| {
+                cx.new(|cx| CompareApp::new(window, cx, external_diff))
             })
             .detach_and_log_err(cx);
         });
