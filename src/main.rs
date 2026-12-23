@@ -1853,6 +1853,7 @@ impl CompareApp {
     }
 
     fn render_side(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab_id = self.active_tab_id();
         let file_dirty = match side {
             Side::Left => self.left_path.is_some() && self.left_dirty,
             Side::Right => self.right_path.is_some() && self.right_dirty,
@@ -1880,6 +1881,17 @@ impl CompareApp {
             .flex_1()
             .min_w(px(0.))
             .bg(rgb(0x11151c))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                if let Some(path) = paths.paths().first() {
+                    this.load_path(
+                        tab_id,
+                        side,
+                        path.clone(),
+                        window.window_handle(),
+                        cx,
+                    );
+                }
+            }))
             .child(
                 div()
                     .h(px(PANE_HEADER_HEIGHT))
