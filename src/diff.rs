@@ -12,6 +12,26 @@ pub struct Anchor {
     pub right_range: Range<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlignmentOverride {
+    pub left_range: Range<usize>,
+    pub right_range: Range<usize>,
+    pub left_line: usize,
+    pub right_line: usize,
+}
+
+pub fn truncate_alignments_at(
+    alignments: &mut Vec<AlignmentOverride>,
+    boundary: &AlignmentOverride,
+) {
+    alignments.retain(|alignment| {
+        (alignment.left_range == boundary.left_range
+            && alignment.right_range == boundary.right_range)
+            || (alignment.left_line < boundary.left_line
+                && alignment.right_line < boundary.right_line)
+    });
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Comparison {
     identical: bool,
@@ -117,6 +137,104 @@ impl Comparison {
         result
     }
 
+    pub fn new_with_alignment_overrides(
+        left: &str,
+        right: &str,
+        overrides: &[AlignmentOverride],
+    ) -> Self {
+        let base = Self::new(left, right);
+        let left_count = base.left_to_right.len();
+        let right_count = base.right_to_left.len();
+        let active_overrides = overrides
+            .iter()
+            .filter(|alignment| {
+                (alignment.left_range.is_empty() && alignment.right_range.is_empty())
+                    || base.anchors.iter().any(|anchor| {
+                        anchor.left_range == alignment.left_range
+                            && anchor.right_range == alignment.right_range
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if active_overrides.is_empty() {
+            return base;
+        }
+
+        let mut boundaries = active_overrides
+            .iter()
+            .map(|alignment| {
+                (
+                    alignment.left_line.min(left_count - 1),
+                    alignment.right_line.min(right_count - 1),
+                )
+            })
+            .collect::<Vec<_>>();
+        boundaries.sort_unstable();
+        let mut monotonic_boundaries = vec![(0, 0)];
+        for boundary in boundaries {
+            if boundary.0 > monotonic_boundaries.last().unwrap().0
+                && boundary.1 > monotonic_boundaries.last().unwrap().1
+            {
+                monotonic_boundaries.push(boundary);
+            }
+        }
+        if monotonic_boundaries.last().copied() != Some((left_count, right_count)) {
+            monotonic_boundaries.push((left_count, right_count));
+        }
+
+        let mut result = Self {
+            identical: false,
+            left_to_right: vec![0; left_count],
+            right_to_left: vec![0; right_count],
+            ..Self::default()
+        };
+        let left_offsets = line_offsets(left);
+        let right_offsets = line_offsets(right);
+        for pair in monotonic_boundaries.windows(2) {
+            let (left_start, right_start) = pair[0];
+            let (left_end, right_end) = pair[1];
+            append_segment(
+                &mut result,
+                left,
+                right,
+                &left_offsets,
+                &right_offsets,
+                left_start..left_end,
+                right_start..right_end,
+                left_count,
+                right_count,
+            );
+        }
+
+        for alignment in active_overrides {
+            let left_line = alignment.left_line.min(left_count - 1);
+            let right_line = alignment.right_line.min(right_count - 1);
+            result
+                .anchors
+                .retain(|anchor| anchor.left_line != left_line && anchor.right_line != right_line);
+            result.anchors.push(Anchor {
+                left_line,
+                right_line,
+                left_range: alignment.left_range,
+                right_range: alignment.right_range,
+            });
+        }
+        result
+            .anchors
+            .sort_by_key(|anchor| (anchor.left_line, anchor.right_line));
+        result.left_anchor_rows = result
+            .anchors
+            .iter()
+            .map(|anchor| anchor.left_line)
+            .collect();
+        result.right_anchor_rows = result
+            .anchors
+            .iter()
+            .map(|anchor| anchor.right_line)
+            .collect();
+        result
+    }
+
     pub fn left_buffer_line_target(&self, source_line: usize) -> usize {
         if self.identical {
             source_line
@@ -132,6 +250,91 @@ impl Comparison {
             mapped_line(source_line, &self.right_to_left)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_segment(
+    result: &mut Comparison,
+    left: &str,
+    right: &str,
+    left_offsets: &[usize],
+    right_offsets: &[usize],
+    left_range: Range<usize>,
+    right_range: Range<usize>,
+    left_count: usize,
+    right_count: usize,
+) {
+    let left_start = line_offset(left_offsets, left_range.start, left.len());
+    let left_end = line_offset(left_offsets, left_range.end, left.len());
+    let right_start = line_offset(right_offsets, right_range.start, right.len());
+    let right_end = line_offset(right_offsets, right_range.end, right.len());
+    let local = Comparison::new(&left[left_start..left_end], &right[right_start..right_end]);
+    result.left_changed.extend(
+        local
+            .left_changed
+            .into_iter()
+            .map(|line| line + left_range.start)
+            .filter(|line| *line < left_range.end),
+    );
+    result.right_changed.extend(
+        local
+            .right_changed
+            .into_iter()
+            .map(|line| line + right_range.start)
+            .filter(|line| *line < right_range.end),
+    );
+    result
+        .anchors
+        .extend(local.anchors.into_iter().map(|anchor| Anchor {
+            left_line: anchor.left_line + left_range.start,
+            right_line: anchor.right_line + right_range.start,
+            left_range: (anchor.left_range.start + left_range.start)
+                ..(anchor.left_range.end + left_range.start),
+            right_range: (anchor.right_range.start + right_range.start)
+                ..(anchor.right_range.end + right_range.start),
+        }));
+    for (line, target) in local.left_to_right.into_iter().enumerate() {
+        let global_line = left_range.start + line;
+        if global_line < left_range.end {
+            result.left_to_right[global_line] = (right_range.start + target).min(right_count - 1);
+        }
+    }
+    for (line, target) in local.right_to_left.into_iter().enumerate() {
+        let global_line = right_range.start + line;
+        if global_line < right_range.end {
+            result.right_to_left[global_line] = (left_range.start + target).min(left_count - 1);
+        }
+    }
+}
+
+fn line_offsets(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut offsets = vec![0];
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' => {
+                index += 1;
+                if bytes.get(index) == Some(&b'\n') {
+                    index += 1;
+                }
+                offsets.push(index);
+            }
+            b'\n' => {
+                index += 1;
+                offsets.push(index);
+            }
+            _ => index += 1,
+        }
+    }
+    if offsets.last().copied() != Some(text.len()) {
+        offsets.push(text.len());
+    }
+    offsets
+}
+
+fn line_offset(offsets: &[usize], line: usize, text_len: usize) -> usize {
+    offsets.get(line).copied().unwrap_or(text_len)
 }
 
 fn line_count(text: &str) -> usize {
@@ -161,144 +364,5 @@ fn mapped_line(source_line: usize, mapping: &[usize]) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identifies_insertions_and_deletions_on_the_correct_sides() {
-        let comparison = Comparison::new("one\ntwo\nfour\n", "zero\none\ntwo\nthree\nfour\n");
-
-        assert_eq!(comparison.left_changed, Vec::<usize>::new());
-        assert_eq!(comparison.right_changed, vec![0, 3]);
-        assert!(comparison.anchors.contains(&Anchor {
-            left_line: 0,
-            right_line: 0,
-            left_range: 0..0,
-            right_range: 0..1
-        }));
-        assert!(comparison.anchors.contains(&Anchor {
-            left_line: 2,
-            right_line: 3,
-            left_range: 2..2,
-            right_range: 3..4
-        }));
-    }
-
-    #[test]
-    fn maps_buffer_lines_through_insertions_in_both_directions() {
-        let comparison = Comparison::new("a\nb\nc\n", "x\na\nb\nc\n");
-
-        assert_eq!(comparison.left_buffer_line_target(0), 1);
-        assert_eq!(comparison.right_buffer_line_target(0), 0);
-        assert_eq!(comparison.right_buffer_line_target(1), 0);
-    }
-
-    #[test]
-    fn maps_a_middle_buffer_line_after_an_earlier_insertion() {
-        let left = (0..100)
-            .map(|line| format!("line {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut right_lines = left.lines().map(str::to_owned).collect::<Vec<_>>();
-        right_lines.insert(20, "inserted".to_string());
-        let right = right_lines.join("\n");
-        let comparison = Comparison::new(&left, &right);
-        assert_eq!(comparison.left_buffer_line_target(57), 58);
-        assert_eq!(comparison.right_buffer_line_target(58), 57);
-    }
-
-    #[test]
-    fn preserves_identical_scroll_offsets_past_the_last_line() {
-        let text = (0..52)
-            .map(|line| format!("line {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let comparison = Comparison::new(&text, &text);
-        assert_eq!(comparison.left_buffer_line_target(35), 35);
-        assert_eq!(comparison.right_buffer_line_target(35), 35);
-    }
-
-    #[test]
-    fn maps_the_end_position_after_an_inserted_line_near_eof() {
-        let left = (0..53)
-            .map(|line| format!("line {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut right_lines = left.lines().map(str::to_owned).collect::<Vec<_>>();
-        right_lines.insert(46, "inserted".to_string());
-        let right = right_lines.join("\n");
-        let comparison = Comparison::new(&left, &right);
-        assert_eq!(comparison.left_buffer_line_target(52), 53);
-    }
-
-    #[test]
-    fn jumps_after_the_last_shared_line_for_a_large_insertion() {
-        let left_lines = (0..60)
-            .map(|line| format!("line {line}"))
-            .collect::<Vec<_>>();
-        let left = left_lines.join("\n");
-        let mut right_lines = left_lines;
-        right_lines.splice(24..24, (0..35).map(|line| format!("inserted {line}")));
-        let right = right_lines.join("\n");
-        let comparison = Comparison::new(&left, &right);
-        assert_eq!(comparison.left_buffer_line_target(23), 23);
-        assert_eq!(comparison.left_buffer_line_target(24), 59);
-    }
-
-    #[test]
-    fn preserves_scroll_distance_past_eof_after_an_insertion() {
-        let left = (0..53)
-            .map(|line| format!("line {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut right_lines = left.lines().map(str::to_owned).collect::<Vec<_>>();
-        right_lines.insert(46, "inserted".to_string());
-        let right = right_lines.join("\n");
-        let comparison = Comparison::new(&left, &right);
-        assert_eq!(comparison.left_buffer_line_target(65), 66);
-        assert_eq!(comparison.right_buffer_line_target(66), 65);
-    }
-
-    #[test]
-    fn unchanged_text_has_no_change_ranges() {
-        let comparison = Comparison::new("same\ntext\n", "same\ntext\n");
-
-        assert!(comparison.left_changed.is_empty());
-        assert!(comparison.right_changed.is_empty());
-        assert!(comparison.anchors.is_empty());
-    }
-
-    #[test]
-    fn highlights_replaced_lines_on_both_sides() {
-        let comparison = Comparison::new("before\nold\nafter\n", "before\nnew\nafter\n");
-
-        assert_eq!(comparison.left_changed, vec![1]);
-        assert_eq!(comparison.right_changed, vec![1]);
-        assert_eq!(
-            comparison.anchors,
-            vec![Anchor {
-                left_line: 1,
-                right_line: 1,
-                left_range: 1..2,
-                right_range: 1..2
-            }]
-        );
-    }
-
-    #[test]
-    fn anchors_deleted_lines_at_the_matching_insertion_point() {
-        let comparison = Comparison::new("one\ntwo\nthree\n", "one\nthree\n");
-
-        assert_eq!(comparison.left_changed, vec![1]);
-        assert!(comparison.right_changed.is_empty());
-        assert_eq!(
-            comparison.anchors,
-            vec![Anchor {
-                left_line: 1,
-                right_line: 1,
-                left_range: 1..2,
-                right_range: 1..1
-            }]
-        );
-    }
-}
+#[path = "diff_tests.rs"]
+mod tests;

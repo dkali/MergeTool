@@ -2,6 +2,7 @@ mod diff;
 
 use std::{
     cell::RefCell,
+    collections::{HashMap, HashSet},
     fs,
     ops::{Deref, DerefMut, Range},
     path::PathBuf,
@@ -10,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use diff::{Comparison, LINE_HEIGHT};
+use diff::{AlignmentOverride, Comparison, LINE_HEIGHT, truncate_alignments_at};
 use gpui_kit::{
     assets::IconName,
     component::button::{Button, ButtonVariants},
@@ -18,9 +19,12 @@ use gpui_kit::{
         Editor, EditorState, Enter, Input, InputEvent, InputState, LineDecoration,
         LineDecorationCollection, LineDecorationProvider,
     },
+    component::menu::ContextMenuExt,
     prelude::*,
     *,
 };
+
+actions!(anchor_map_menu, [AddAnchorLink, RemoveAnchorLinks]);
 
 const PANE_HEADER_HEIGHT: f32 = 49.0;
 
@@ -48,6 +52,19 @@ fn center_buffer_line_at(state: &EditorState, scroll_y: f64) -> usize {
     display_map.display_row_to_buffer_line(
         (center_display_row(state, scroll_y).floor() as usize).min(display_row_count - 1),
     ) + 1
+}
+
+fn buffer_line_at_screen_y(state: &EditorState, screen_y: Pixels) -> usize {
+    let display_map = state.display_map();
+    let row_count = display_map.display_row_count();
+    if row_count == 0 {
+        return 0;
+    }
+    let viewport_y = f64::from(f32::from(screen_y - state.input_bounds().origin.y));
+    let display_row = ((viewport_y - state.scroll_y_f64()) / line_height(state))
+        .floor()
+        .max(0.0) as usize;
+    display_map.display_row_to_buffer_line(display_row.min(row_count - 1))
 }
 
 fn scroll_y_to_center_buffer_line(state: &EditorState, buffer_line: usize) -> f64 {
@@ -106,11 +123,80 @@ enum Side {
     Right,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MergeAction {
     Replace,
     InsertBefore,
     InsertAfter,
+}
+
+#[derive(Clone, Debug)]
+struct AnchorDrag {
+    anchor: diff::Anchor,
+    side: Side,
+}
+
+fn anchor_with_preview(
+    anchor: &diff::Anchor,
+    preview: Option<&(AnchorDrag, usize)>,
+) -> diff::Anchor {
+    let mut displayed = anchor.clone();
+    if let Some((drag, line)) = preview
+        && drag.anchor.left_range == anchor.left_range
+        && drag.anchor.right_range == anchor.right_range
+    {
+        match drag.side {
+            Side::Left => displayed.left_line = *line,
+            Side::Right => displayed.right_line = *line,
+        }
+    }
+    displayed
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct AnchorKey {
+    left_start: usize,
+    left_end: usize,
+    right_start: usize,
+    right_end: usize,
+}
+
+impl From<&diff::Anchor> for AnchorKey {
+    fn from(anchor: &diff::Anchor) -> Self {
+        Self {
+            left_start: anchor.left_range.start,
+            left_end: anchor.left_range.end,
+            right_start: anchor.right_range.start,
+            right_end: anchor.right_range.end,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AnchorLineInputs {
+    left: Entity<InputState>,
+    right: Entity<InputState>,
+    left_line: usize,
+    right_line: usize,
+}
+
+struct AnchorDragPreview {
+    side: Side,
+}
+
+impl Render for AnchorDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(0x3b3020))
+            .text_color(rgb(0xffc66d))
+            .child(match self.side {
+                Side::Left => "←",
+                Side::Right => "→",
+            })
+    }
 }
 
 fn modified_side(
@@ -123,6 +209,15 @@ fn modified_side(
         (true, false) => Some(Side::Left),
         (false, true) => Some(Side::Right),
         (true, true) => Some(last_modified_side.unwrap_or(Side::Left)),
+    }
+}
+
+fn parse_anchor_line_number(value: &str, line_count: usize) -> Option<usize> {
+    let line = value.trim().parse::<usize>().ok()?;
+    if (1..=line_count).contains(&line) {
+        Some(line - 1)
+    } else {
+        None
     }
 }
 
@@ -151,6 +246,20 @@ fn merge_action(modifiers: Modifiers) -> MergeAction {
         MergeAction::InsertAfter
     } else {
         MergeAction::Replace
+    }
+}
+
+fn merge_indicator(modifiers: Modifiers, side: Side) -> &'static str {
+    let direction = match side {
+        Side::Left => "←",
+        Side::Right => "→",
+    };
+    match merge_action(modifiers) {
+        MergeAction::Replace => direction,
+        MergeAction::InsertBefore if side == Side::Left => "↑←",
+        MergeAction::InsertBefore => "↑→",
+        MergeAction::InsertAfter if side == Side::Left => "↓←",
+        MergeAction::InsertAfter => "↓→",
     }
 }
 
@@ -320,6 +429,11 @@ struct ComparisonTab {
     right_decorations: LineDecorationCollection,
     comparison: Comparison,
     comparison_revision: u64,
+    alignment_overrides: Vec<AlignmentOverride>,
+    anchor_line_inputs: HashMap<AnchorKey, AnchorLineInputs>,
+    context_anchor_lines: Option<(usize, usize)>,
+    drag_preview: Option<(AnchorDrag, usize)>,
+    drag_preview_revision: u64,
     error: Option<String>,
     last_left_scroll: f64,
     last_right_scroll: f64,
@@ -333,6 +447,7 @@ struct ComparisonTab {
 struct CompareApp {
     tabs: Vec<ComparisonTab>,
     active_tab: usize,
+    active_modifiers: Modifiers,
     next_tab_id: usize,
     scroll_beyond_last_line_rows: usize,
     _subscriptions: Vec<Subscription>,
@@ -361,6 +476,7 @@ impl CompareApp {
         let mut app = Self {
             tabs: vec![tab],
             active_tab: 0,
+            active_modifiers: Modifiers::none(),
             next_tab_id: 1,
             scroll_beyond_last_line_rows,
             _subscriptions: Vec::new(),
@@ -443,6 +559,11 @@ impl CompareApp {
             right_decorations,
             comparison: Comparison::default(),
             comparison_revision: 0,
+            alignment_overrides: Vec::new(),
+            anchor_line_inputs: HashMap::new(),
+            context_anchor_lines: None,
+            drag_preview: None,
+            drag_preview_revision: 0,
             error: None,
             last_left_scroll: 0.0,
             last_right_scroll: 0.0,
@@ -595,6 +716,52 @@ impl CompareApp {
         cx.notify();
     }
 
+    fn sync_anchor_line_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let anchors = self.comparison.anchors.clone();
+        let valid_keys = anchors.iter().map(AnchorKey::from).collect::<HashSet<_>>();
+        self.anchor_line_inputs
+            .retain(|key, _| valid_keys.contains(key));
+
+        for anchor in anchors {
+            let displayed = anchor_with_preview(&anchor, self.drag_preview.as_ref());
+            let key = AnchorKey::from(&anchor);
+            if let Some(inputs) = self.anchor_line_inputs.get_mut(&key) {
+                if inputs.left_line != displayed.left_line {
+                    let value = (displayed.left_line + 1).to_string();
+                    inputs
+                        .left
+                        .update(cx, |state, cx| state.set_value(value, window, cx));
+                    inputs.left_line = displayed.left_line;
+                }
+                if inputs.right_line != displayed.right_line {
+                    let value = (displayed.right_line + 1).to_string();
+                    inputs
+                        .right
+                        .update(cx, |state, cx| state.set_value(value, window, cx));
+                    inputs.right_line = displayed.right_line;
+                }
+            } else {
+                let left = cx.new(|cx| InputState::new(window, cx));
+                let right = cx.new(|cx| InputState::new(window, cx));
+                left.update(cx, |state, cx| {
+                    state.set_value((displayed.left_line + 1).to_string(), window, cx)
+                });
+                right.update(cx, |state, cx| {
+                    state.set_value((displayed.right_line + 1).to_string(), window, cx)
+                });
+                self.anchor_line_inputs.insert(
+                    key,
+                    AnchorLineInputs {
+                        left,
+                        right,
+                        left_line: displayed.left_line,
+                        right_line: displayed.right_line,
+                    },
+                );
+            }
+        }
+    }
+
     fn text(&self, side: Side, cx: &App) -> String {
         match side {
             Side::Left => self.left.read(cx).value().to_string(),
@@ -698,6 +865,17 @@ impl CompareApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let destination_range = match destination_side {
+            Side::Left => &anchor.left_range,
+            Side::Right => &anchor.right_range,
+        };
+        let source_range = match destination_side {
+            Side::Left => &anchor.right_range,
+            Side::Right => &anchor.left_range,
+        };
+        if destination_range.is_empty() && source_range.is_empty() {
+            return;
+        }
         let (source_side, source_range, destination_range) = match destination_side {
             Side::Left => (Side::Right, &anchor.right_range, &anchor.left_range),
             Side::Right => (Side::Left, &anchor.left_range, &anchor.right_range),
@@ -735,6 +913,167 @@ impl CompareApp {
         self.mark_dirty(destination_side);
         self.error = None;
         self.recompute(cx);
+    }
+
+    fn update_anchor_drag(&mut self, drag: AnchorDrag, screen_y: Pixels, cx: &mut Context<Self>) {
+        let editor = match drag.side {
+            Side::Left => self.left.clone(),
+            Side::Right => self.right.clone(),
+        };
+        let target_line = buffer_line_at_screen_y(&editor.read(cx), screen_y);
+        let is_same_anchor = |current: &AnchorDrag| {
+            current.anchor.left_range == drag.anchor.left_range
+                && current.anchor.right_range == drag.anchor.right_range
+                && current.side == drag.side
+        };
+        if self
+            .drag_preview
+            .as_ref()
+            .is_some_and(|(current, line)| is_same_anchor(current) && *line == target_line)
+        {
+            return;
+        }
+        self.drag_preview_revision = self.drag_preview_revision.wrapping_add(1);
+        self.drag_preview = Some((drag, target_line));
+        cx.notify();
+    }
+
+    fn drop_anchor_drag(&mut self, drag: &AnchorDrag, cx: &mut Context<Self>) {
+        self.drag_preview_revision = self.drag_preview_revision.wrapping_add(1);
+        let Some((preview, moved_line)) = self.drag_preview.take() else {
+            return;
+        };
+        if preview.anchor.left_range != drag.anchor.left_range
+            || preview.anchor.right_range != drag.anchor.right_range
+            || preview.side != drag.side
+        {
+            cx.notify();
+            return;
+        }
+        let Some(anchor) = self
+            .comparison
+            .anchors
+            .iter()
+            .find(|anchor| {
+                anchor.left_range == drag.anchor.left_range
+                    && anchor.right_range == drag.anchor.right_range
+            })
+            .cloned()
+        else {
+            cx.notify();
+            return;
+        };
+        self.set_anchor_endpoint(&anchor, drag.side, moved_line, cx);
+    }
+
+    fn set_anchor_endpoint(
+        &mut self,
+        anchor: &diff::Anchor,
+        side: Side,
+        moved_line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let (left_line, right_line) = match side {
+            Side::Left => (moved_line, anchor.right_line),
+            Side::Right => (anchor.left_line, moved_line),
+        };
+        let alignment = AlignmentOverride {
+            left_range: anchor.left_range.clone(),
+            right_range: anchor.right_range.clone(),
+            left_line,
+            right_line,
+        };
+        truncate_alignments_at(&mut self.alignment_overrides, &alignment);
+        if let Some(existing) = self.alignment_overrides.iter_mut().find(|existing| {
+            existing.left_range == alignment.left_range
+                && existing.right_range == alignment.right_range
+        }) {
+            *existing = alignment;
+        } else {
+            self.alignment_overrides.push(alignment);
+        }
+        self.error = None;
+        self.recompute(cx);
+    }
+
+    fn add_anchor_link_at_context_position(&mut self, cx: &mut Context<Self>) {
+        let Some((left_line, right_line)) = self.context_anchor_lines.take() else {
+            self.error = Some("Could not determine the clicked line in the anchor map".into());
+            cx.notify();
+            return;
+        };
+        let alignment = AlignmentOverride {
+            left_range: left_line..left_line,
+            right_range: right_line..right_line,
+            left_line,
+            right_line,
+        };
+        truncate_alignments_at(&mut self.alignment_overrides, &alignment);
+        if let Some(existing) = self.alignment_overrides.iter_mut().find(|existing| {
+            existing.left_range == alignment.left_range
+                && existing.right_range == alignment.right_range
+        }) {
+            *existing = alignment;
+        } else {
+            self.alignment_overrides.push(alignment);
+        }
+        self.error = None;
+        self.recompute(cx);
+    }
+
+    fn remove_manual_anchor_links(&mut self, cx: &mut Context<Self>) {
+        self.alignment_overrides.clear();
+        self.drag_preview = None;
+        self.error = None;
+        self.recompute(cx);
+    }
+
+    fn commit_anchor_line_input(&mut self, key: AnchorKey, side: Side, cx: &mut Context<Self>) {
+        let inputs = match self.anchor_line_inputs.get(&key) {
+            Some(inputs) => inputs,
+            None => return,
+        };
+        let value = match side {
+            Side::Left => inputs.left.read(cx).value().to_string(),
+            Side::Right => inputs.right.read(cx).value().to_string(),
+        };
+        let line_count = self.text(side, cx).lines().count().max(1);
+        let Some(line) = parse_anchor_line_number(&value, line_count) else {
+            self.error = Some(format!("Enter a line number from 1 to {line_count}"));
+            cx.notify();
+            return;
+        };
+        let Some(anchor) = self
+            .comparison
+            .anchors
+            .iter()
+            .find(|anchor| AnchorKey::from(*anchor) == key)
+            .cloned()
+        else {
+            return;
+        };
+        self.set_anchor_endpoint(&anchor, side, line, cx);
+    }
+
+    fn clear_drag_preview_later(&mut self, cx: &mut Context<Self>) {
+        if self.drag_preview.is_none() {
+            return;
+        }
+        let revision = self.drag_preview_revision;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            if let Err(error) = this.update(cx, |this, cx| {
+                if this.drag_preview_revision == revision && this.drag_preview.take().is_some() {
+                    this.drag_preview_revision = this.drag_preview_revision.wrapping_add(1);
+                    cx.notify();
+                }
+            }) {
+                eprintln!("Could not clear the anchor drag preview: {error}");
+            }
+        })
+        .detach();
     }
 
     fn navigate_difference(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -827,6 +1166,7 @@ impl CompareApp {
         let revision = self.comparison_revision;
         let left_text = self.text(Side::Left, cx);
         let right_text = self.text(Side::Right, cx);
+        let alignment_overrides = self.alignment_overrides.clone();
 
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -848,7 +1188,13 @@ impl CompareApp {
 
             let comparison = cx
                 .background_executor()
-                .spawn(async move { Comparison::new(&left_text, &right_text) })
+                .spawn(async move {
+                    Comparison::new_with_alignment_overrides(
+                        &left_text,
+                        &right_text,
+                        &alignment_overrides,
+                    )
+                })
                 .await;
 
             if let Err(error) = this.update(cx, |this, cx| {
@@ -1216,12 +1562,28 @@ impl CompareApp {
         index: usize,
         left_y: f64,
         right_y: f64,
+        modifiers: Modifiers,
+        line_inputs: AnchorLineInputs,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + 'static {
-        let (left_label, right_label) = (
-            format!("L{:>3}", anchor.left_line + 1),
-            format!("R{:>3}", anchor.right_line + 1),
-        );
+        let key = AnchorKey::from(anchor);
+        let left_input_id = format!("anchor-left-line-{}-{index}", key.left_start);
+        let right_input_id = format!("anchor-right-line-{}-{index}", key.right_start);
+        let left_input_width =
+            (line_inputs.left.read(cx).value().len() as f32 * 10.0 + 24.0).max(40.0);
+        let right_input_width =
+            (line_inputs.right.read(cx).value().len() as f32 * 10.0 + 24.0).max(40.0);
+        let left_input_key = key;
+        let right_input_key = key;
+        let left_drag = AnchorDrag {
+            anchor: anchor.clone(),
+            side: Side::Left,
+        };
+        let right_drag = AnchorDrag {
+            anchor: anchor.clone(),
+            side: Side::Right,
+        };
+        let compare_app = cx.entity();
         let left_anchor = anchor.clone();
         let right_anchor = anchor.clone();
         let top = left_y.min(right_y);
@@ -1289,15 +1651,55 @@ impl CompareApp {
                             .text_xs()
                             .font_family("monospace")
                             .text_color(rgb(0xb8c5d6))
-                            .child(left_label)
+                            .child(
+                                div()
+                                    .on_action(cx.listener(move |this, action: &Enter, _, cx| {
+                                        if Enter::is_primary(action) {
+                                            this.commit_anchor_line_input(
+                                                left_input_key,
+                                                Side::Left,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(
+                                        Input::new(&line_inputs.left)
+                                            .id(left_input_id)
+                                            .w(px(left_input_width)),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .id(format!("anchor-left-{index}"))
                                     .cursor_pointer()
                                     .rounded_sm()
                                     .px_1()
-                                    .text_color(rgb(0x6da9d6))
-                                    .hover(|style| style.bg(rgb(0x283241)))
+                                    .text_color(
+                                        if merge_action(modifiers) == MergeAction::Replace {
+                                            rgb(0x6da9d6)
+                                        } else {
+                                            rgb(0xffc66d)
+                                        },
+                                    )
+                                    .bg(if merge_action(modifiers) == MergeAction::Replace {
+                                        rgb(0x151b24)
+                                    } else {
+                                        rgb(0x3b3020)
+                                    })
+                                    .hover(|style| style.bg(rgb(0x46566a)))
+                                    .on_drag(left_drag.clone(), |drag, _, _, cx| {
+                                        cx.new(|_| AnchorDragPreview { side: drag.side })
+                                    })
+                                    .on_drag_move({
+                                        let compare_app = compare_app.clone();
+                                        move |event: &DragMoveEvent<AnchorDrag>, _, app| {
+                                            let drag = event.drag(app).clone();
+                                            let screen_y = event.event.position.y;
+                                            compare_app.update(app, |this, cx| {
+                                                this.update_anchor_drag(drag, screen_y, cx);
+                                            });
+                                        }
+                                    })
                                     .on_click(cx.listener(
                                         move |this, event: &ClickEvent, window, cx| {
                                             let action = merge_action(event.modifiers());
@@ -1310,17 +1712,41 @@ impl CompareApp {
                                             );
                                         },
                                     ))
-                                    .child("←"),
+                                    .child(merge_indicator(modifiers, Side::Left)),
                             )
-                            .child(div().text_color(rgb(0x6da9d6)).child("─●─"))
+                            .child(div().text_color(rgb(0x6da9d6)).child("●"))
                             .child(
                                 div()
                                     .id(format!("anchor-right-{index}"))
                                     .cursor_pointer()
                                     .rounded_sm()
                                     .px_1()
-                                    .text_color(rgb(0x6da9d6))
-                                    .hover(|style| style.bg(rgb(0x283241)))
+                                    .text_color(
+                                        if merge_action(modifiers) == MergeAction::Replace {
+                                            rgb(0x6da9d6)
+                                        } else {
+                                            rgb(0xffc66d)
+                                        },
+                                    )
+                                    .bg(if merge_action(modifiers) == MergeAction::Replace {
+                                        rgb(0x151b24)
+                                    } else {
+                                        rgb(0x3b3020)
+                                    })
+                                    .hover(|style| style.bg(rgb(0x46566a)))
+                                    .on_drag(right_drag.clone(), |drag, _, _, cx| {
+                                        cx.new(|_| AnchorDragPreview { side: drag.side })
+                                    })
+                                    .on_drag_move({
+                                        let compare_app = compare_app.clone();
+                                        move |event: &DragMoveEvent<AnchorDrag>, _, app| {
+                                            let drag = event.drag(app).clone();
+                                            let screen_y = event.event.position.y;
+                                            compare_app.update(app, |this, cx| {
+                                                this.update_anchor_drag(drag, screen_y, cx);
+                                            });
+                                        }
+                                    })
                                     .on_click(cx.listener(
                                         move |this, event: &ClickEvent, window, cx| {
                                             let action = merge_action(event.modifiers());
@@ -1333,9 +1759,25 @@ impl CompareApp {
                                             );
                                         },
                                     ))
-                                    .child("→"),
+                                    .child(merge_indicator(modifiers, Side::Right)),
                             )
-                            .child(right_label),
+                            .child(
+                                div()
+                                    .on_action(cx.listener(move |this, action: &Enter, _, cx| {
+                                        if Enter::is_primary(action) {
+                                            this.commit_anchor_line_input(
+                                                right_input_key,
+                                                Side::Right,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(
+                                        Input::new(&line_inputs.right)
+                                            .id(right_input_id)
+                                            .w(px(right_input_width)),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -1343,6 +1785,7 @@ impl CompareApp {
 
 impl Render for CompareApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_anchor_line_inputs(window, cx);
         let tab_count = self.tabs.len();
         let active_tab = self.active_tab;
         let tab_elements = (0..tab_count)
@@ -1463,16 +1906,17 @@ impl Render for CompareApp {
                 .anchors
                 .iter()
                 .map(|anchor| {
+                    let displayed_anchor = anchor_with_preview(anchor, self.drag_preview.as_ref());
                     (
-                        anchor.clone(),
+                        displayed_anchor.clone(),
                         buffer_line_center_y(
                             &left_state,
-                            anchor.left_line,
+                            displayed_anchor.left_line,
                             self.left_anchor_scroll_y,
                         ),
                         buffer_line_center_y(
                             &right_state,
-                            anchor.right_line,
+                            displayed_anchor.right_line,
                             self.right_anchor_scroll_y,
                         ),
                     )
@@ -1501,8 +1945,24 @@ impl Render for CompareApp {
         );
         let mut anchor_elements = Vec::with_capacity(anchor_positions.len());
         for (index, (anchor, left_y, right_y)) in anchor_positions.iter().enumerate() {
-            anchor_elements.push(Self::render_anchor(anchor, index, *left_y, *right_y, cx));
+            let line_inputs = self
+                .anchor_line_inputs
+                .get(&AnchorKey::from(anchor))
+                .expect("every rendered anchor has line-number inputs")
+                .clone();
+            anchor_elements.push(Self::render_anchor(
+                anchor,
+                index,
+                *left_y,
+                *right_y,
+                self.active_modifiers,
+                line_inputs,
+                cx,
+            ));
         }
+        let context_menu_app = cx.entity();
+        let context_menu_left = self.left.clone();
+        let context_menu_right = self.right.clone();
 
         div()
             .size_full()
@@ -1529,6 +1989,24 @@ impl Render for CompareApp {
                     }
                 }
             }))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if this.active_modifiers != event.modifiers {
+                    this.active_modifiers = event.modifiers;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AddAnchorLink, _, cx| {
+                this.add_anchor_link_at_context_position(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RemoveAnchorLinks, _, cx| {
+                this.remove_manual_anchor_links(cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.clear_drag_preview_later(cx);
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -1660,11 +2138,32 @@ impl Render for CompareApp {
                             )
                             .child(
                                 div()
+                                    .id("anchor-map-drop-target")
                                     .relative()
                                     .flex_1()
                                     .min_h(px(0.))
                                     .overflow_hidden()
-                                    .children(anchor_elements),
+                                    .children(anchor_elements)
+                                    .on_drop(cx.listener(|this, drag: &AnchorDrag, _, cx| {
+                                        this.drop_anchor_drag(drag, cx);
+                                    }))
+                                    .context_menu(move |menu, window, menu_cx| {
+                                        let position = window.mouse_position();
+                                        let left_line = buffer_line_at_screen_y(
+                                            &context_menu_left.read(menu_cx),
+                                            position.y,
+                                        );
+                                        let right_line = buffer_line_at_screen_y(
+                                            &context_menu_right.read(menu_cx),
+                                            position.y,
+                                        );
+                                        context_menu_app.update(menu_cx, |this, _| {
+                                            this.context_anchor_lines =
+                                                Some((left_line, right_line));
+                                        });
+                                        menu.menu("Add anchor link", Box::new(AddAnchorLink))
+                                            .menu("Reset anchor links", Box::new(RemoveAnchorLinks))
+                                    }),
                             ),
                     )
                     .child(self.render_side(Side::Right, cx)),
@@ -1740,92 +2239,4 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        Comparison, MergeAction, Modifiers, Side, merge_action, modified_side,
-        nearest_difference_line, splice_lines,
-    };
-
-    #[test]
-    fn replacing_lines_preserves_surrounding_text_and_crlf_endings() {
-        assert_eq!(
-            splice_lines("before\r\nold\r\nafter\r\n", 1..2, "new\r\n"),
-            "before\r\nnew\r\nafter\r\n"
-        );
-    }
-
-    #[test]
-    fn inserting_before_and_after_keeps_line_boundaries() {
-        assert_eq!(
-            splice_lines("first\nlast", 1..1, "middle"),
-            "first\nmiddle\nlast"
-        );
-        assert_eq!(
-            splice_lines("first\nlast", 2..2, "after"),
-            "first\nlast\nafter"
-        );
-    }
-
-    #[test]
-    fn empty_source_block_removes_the_destination_block() {
-        assert_eq!(
-            splice_lines("before\nremove\nafter\n", 1..2, ""),
-            "before\nafter\n"
-        );
-    }
-
-    #[test]
-    fn merge_modifiers_choose_the_requested_insertion_side() {
-        assert!(matches!(
-            merge_action(Modifiers::shift()),
-            MergeAction::InsertBefore
-        ));
-        let after_modifier = if cfg!(target_os = "windows") {
-            Modifiers::alt()
-        } else {
-            Modifiers::command()
-        };
-        assert!(matches!(
-            merge_action(after_modifier),
-            MergeAction::InsertAfter
-        ));
-    }
-
-    #[test]
-    fn save_selects_the_only_dirty_pane_or_the_most_recent_dirty_pane() {
-        assert_eq!(modified_side(false, false, None), None);
-        assert_eq!(
-            modified_side(true, false, Some(Side::Right)),
-            Some(Side::Left)
-        );
-        assert_eq!(
-            modified_side(false, true, Some(Side::Left)),
-            Some(Side::Right)
-        );
-        assert_eq!(
-            modified_side(true, true, Some(Side::Right)),
-            Some(Side::Right)
-        );
-    }
-
-    #[test]
-    fn difference_navigation_selects_the_nearest_strictly_adjacent_block() {
-        let comparison = Comparison::new(
-            "one\ntwo\nthree\nfour\nfive\n",
-            "one\nchanged-two\nthree\nchanged-four\nfive\n",
-        );
-
-        assert_eq!(
-            nearest_difference_line(&comparison, Side::Left, 2, false),
-            Some(1)
-        );
-        assert_eq!(
-            nearest_difference_line(&comparison, Side::Left, 2, true),
-            Some(3)
-        );
-        assert_eq!(
-            nearest_difference_line(&comparison, Side::Left, 0, false),
-            None
-        );
-    }
-}
+mod tests;

@@ -33,6 +33,14 @@ copy those scroll diagnostics.
 Use the anchor-map arrows to merge a changed block in either direction: click
 to replace the target block, Shift-click to insert above it, or Command-click
 on macOS / Alt-click on Windows to insert below it.
+Right-click the anchor map to add a link at the lines under the pointer or reset
+all manually dragged and added links to restore a fresh comparison.
+Drag either anchor arrow vertically to adjust that side's line alignment. The
+opposite endpoint stays fixed, and scrolling below the new anchor follows the
+updated line mapping. Dropping an endpoint onto another anchor's line replaces
+the overlapping link, removes later manual alignments, and recalculates the
+diff from the new alignment. Edit either displayed line number and press Enter
+to move that endpoint; line numbers are one-based and must be within the file.
 Arrow merges preserve the destination pane's scroll position. Press **F7** to
 center the previous difference above the red guide, or **F8** to center the
 next difference below it.
