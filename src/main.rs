@@ -1265,6 +1265,7 @@ impl CompareApp {
             Side::Right => self.right.clone(),
         };
         let previous_scroll_y = editor.read(cx).scroll_y_f64();
+        let previous_cursor_position = editor.read(cx).cursor_position();
         match destination_side {
             Side::Left => {
                 self.left_anchor_scroll_y = previous_scroll_y;
@@ -1278,7 +1279,8 @@ impl CompareApp {
             }
         }
         editor.update(cx, |state, cx| {
-            state.set_value(updated, window, cx);
+            state.replace_all(updated, window, cx);
+            state.set_cursor_position(previous_cursor_position, window, cx);
             state.set_scroll_y_f64(previous_scroll_y, cx);
         });
         self.mark_dirty(destination_side);
@@ -2525,7 +2527,20 @@ impl Render for CompareApp {
                 } else {
                     event.keystroke.modifiers.control
                 };
-                if event.keystroke.key == "s" && save_modifier {
+                if event.keystroke.key == "z" && save_modifier {
+                    let left = this.left.clone();
+                    let right = this.right.clone();
+                    let left_scroll = left.read(cx).scroll_y_f64();
+                    let right_scroll = right.read(cx).scroll_y_f64();
+                    cx.defer(move |app| {
+                        left.update(app, |state, cx| {
+                            state.set_scroll_y_f64(left_scroll, cx);
+                        });
+                        right.update(app, |state, cx| {
+                            state.set_scroll_y_f64(right_scroll, cx);
+                        });
+                    });
+                } else if event.keystroke.key == "s" && save_modifier {
                     this.save_modified(window.window_handle(), cx);
                 } else {
                     match event.keystroke.key.as_str() {
