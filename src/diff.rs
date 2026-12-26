@@ -409,11 +409,11 @@ fn word_change_ranges(
                     right_offset += value.len();
                 }
                 ChangeTag::Delete => {
-                    push_trimmed_change_range(&mut left_ranges, left_start + left_offset, value);
+                    push_changed_text_range(&mut left_ranges, left_start + left_offset, value);
                     left_offset += value.len();
                 }
                 ChangeTag::Insert => {
-                    push_trimmed_change_range(&mut right_ranges, right_start + right_offset, value);
+                    push_changed_text_range(&mut right_ranges, right_start + right_offset, value);
                     right_offset += value.len();
                 }
             }
@@ -423,13 +423,11 @@ fn word_change_ranges(
     (left_ranges, right_ranges)
 }
 
-fn push_trimmed_change_range(ranges: &mut Vec<Range<usize>>, start: usize, value: &str) {
-    if value.trim().is_empty() {
+fn push_changed_text_range(ranges: &mut Vec<Range<usize>>, start: usize, value: &str) {
+    if value.is_empty() {
         return;
     }
-    let leading_whitespace = value.len() - value.trim_start().len();
-    let end = value.trim_end().len();
-    push_change_range(ranges, (start + leading_whitespace)..(start + end));
+    push_change_range(ranges, start..(start + value.len()));
 }
 
 fn push_change_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
